@@ -1,0 +1,1073 @@
+---
+title: "03 - Conditional Mean Modelling"
+subtitle: "FTSE 100 Return and Volatility Modelling"
+author: "Koh Chen Yang"
+format:
+  html:
+    theme: cosmo
+    html-math-method: mathml
+    toc: true
+    toc-title: "Contents"
+    toc-location: left
+    toc-depth: 2
+    number-sections: true
+    code-fold: true
+    code-summary: "Show R code"
+    code-tools: true
+    embed-resources: true
+  pdf:
+    documentclass: article
+    toc: true
+    toc-depth: 2
+    number-sections: true
+    geometry: margin=1in
+    fontsize: 11pt
+    colorlinks: true
+execute:
+  echo: true
+  warning: true
+  message: false
+fig-width: 10
+fig-height: 5
+fig-align: center
+editor: source
+---
+
+# Can past returns help predict the next move?
+
+Notebook 02 found evidence that daily FTSE 100 log returns are stationary. Here we ask whether recent returns and past forecast errors help explain the next day's return. This matters for volatility modelling because the variance equation describes shocks left after fitting the mean.
+
+We compare 36 ARMA specifications, examine their residuals and choose a small set of mean equations for joint estimation with conditional variance models. Notebook 05 evaluates forecast performance.
+
+## Estimation sample
+
+```{r}
+#| label: setup
+#| message: false
+#| warning: false
+
+library(here)
+library(dplyr)
+library(ggplot2)
+library(knitr)
+
+# Identify the project root
+here::i_am("notebooks/03_mean_modelling.qmd")
+
+# Define directory paths
+processed_dir <- here("data", "processed")
+figures_dir <- here("outputs", "figures")
+tables_dir <- here("outputs", "tables")
+models_dir <- here("outputs", "models")
+
+# Create output directories if necessary
+for (path in c(processed_dir, figures_dir, tables_dir, models_dir)) {
+  dir.create(path, recursive = TRUE, showWarnings = FALSE)
+}
+
+ftse <- readRDS(file.path(processed_dir, "ftse_processed.rds"))
+ftse_returns <- filter(ftse, !is.na(log_return))
+sample_split <- readRDS(file.path(processed_dir, "ftse_sample_split.rds"))
+ftse_train <- sample_split$estimation
+ftse_test <- sample_split$evaluation
+r_train <- ftse_train$log_return
+n_train <- length(r_train)
+
+stopifnot(
+  identical(c(ftse_train$date, ftse_test$date), ftse_returns$date),
+  identical(sample_split$cutoff_date, max(ftse_train$date)),
+  max(ftse_train$date) < min(ftse_test$date),
+  all(is.finite(r_train)),
+  isTRUE(all.equal(c(r_train, ftse_test$log_return), ftse_returns$log_return))
+)
+
+save_table <- function(x, name) {
+  write.csv(x, file.path(tables_dir, paste0("03_", name, ".csv")),
+            row.names = FALSE)
+}
+```
+
+All models use the same **`r format(n_train, big.mark = ",")` estimation returns** from `r format(min(ftse_train$date), "%d %B %Y")` through `r format(max(ftse_train$date), "%d %B %Y")`. The remaining `r format(nrow(ftse_test), big.mark = ",")` observations are reserved for evaluation.
+
+## Two benchmarks for the mean
+
+For percentage log returns $R_t$, the centred ARMA model is
+
+$$
+R_t - \mu = \sum_{i=1}^{p}\phi_i(R_{t-i}-\mu)
++ \varepsilon_t + \sum_{j=1}^{q}\theta_j\varepsilon_{t-j}.
+$$
+
+The AR terms use past deviations from the mean. The MA terms use past innovations. The parameter labelled `intercept` by `stats::arima` estimates the unconditional mean $\mu$ in this stationary specification.
+
+- **Constant mean.** ARMA(0,0) estimates $\mu$ and forecasts that same value each day.
+- **Zero mean.** Fixing $\mu=0$ gives a return forecast of zero. This restriction is considered separately in Notebook 04.
+
+Every specification in the initial grid estimates $\mu$. Constant innovation variance is a working assumption that we check after fitting the mean.
+
+# Identifying candidate orders
+
+The autocorrelation function (ACF) measures dependence at each lag. The partial autocorrelation function (PACF) controls for the intervening lags. A clear cutoff in the ACF or PACF can suggest a pure MA or AR model, respectively.
+
+```{r}
+#| label: fig-return-correlogram
+#| fig-cap: "Dashed lines show pointwise 95% reference bounds under independent white noise."
+#| fig-height: 6
+
+max_lag <- 30L
+ci <- 1.96 / sqrt(n_train)
+
+correlations <- function(x) {
+  bind_rows(
+    data.frame(Lag = seq_len(max_lag),
+               Correlation = as.numeric(acf(x, max_lag, plot = FALSE)$acf)[-1],
+               Function = "ACF"),
+    data.frame(Lag = seq_len(max_lag),
+               Correlation = as.numeric(pacf(x, max_lag, plot = FALSE)$acf),
+               Function = "PACF")
+  )
+}
+correlogram <- correlations(r_train)
+significant_lags <- filter(correlogram, abs(Correlation) > ci)
+save_table(correlogram, "acf_pacf")
+save_table(significant_lags, "significant_acf_pacf_lags")
+
+show_chart <- function(plot, name, height = 7) {
+  plot <- plot + theme_minimal(base_size = 12) +
+    theme(plot.title = element_text(face = "bold", colour = "#16365C"),
+          strip.text = element_text(face = "bold", hjust = 0),
+          panel.grid.minor = element_blank())
+  ggsave(file.path(figures_dir, paste0("03_", name, ".pdf")),
+         plot = plot, width = 10, height = height)
+  print(plot)
+}
+
+cor_plot <- function(data) {
+  ggplot(data, aes(Lag, Correlation)) +
+    geom_hline(yintercept = 0, colour = "grey50") +
+    geom_hline(yintercept = c(-ci, ci), colour = "#B3424C",
+               linetype = "dashed") +
+    geom_segment(aes(xend = Lag, yend = 0), colour = "#16365C",
+                 linewidth = 0.75) +
+    scale_x_continuous(breaks = c(1, seq(5, max_lag, 5))) +
+    labs(x = "Lag (observations)", y = "Correlation")
+}
+p_returns <- cor_plot(correlogram) +
+  facet_wrap(~ Function, ncol = 1) +
+  labs(title = "Serial dependence in FTSE 100 returns")
+show_chart(p_returns, "acf_pacf", 6)
+```
+
+The largest absolute sample autocorrelation over 30 lags is `r round(max(abs(correlogram$Correlation[correlogram$Function == "ACF"])), 3)`. Several spikes cross the reference bounds, but neither plot shows a clear cutoff. The bounds apply to individual lags and are sensitive to volatility clustering.
+
+We compare all combinations of $p,q \in \{0,1,\ldots,5\}$. The upper limit keeps the search manageable. Dependence at longer lags can still arise through the AR recursion.
+
+# Estimation and model comparison
+
+## Numerical checks
+
+We fit each model by Gaussian maximum likelihood. Before calculating standard errors, we check convergence, coefficient and likelihood finiteness, and positive definiteness of the coefficient covariance matrix. If a check fails, we retry with conditional sum-of-squares starting values and maximise the same Gaussian likelihood.
+
+```{r}
+#| label: fit-grid
+
+# Construct candidate model grid
+model_grid <- expand.grid(
+  p = 0:5,
+  q = 0:5
+)
+
+# Check the full covariance matrix before computing standard errors.
+valid_covariance <- function(fit) {
+  V <- tryCatch(vcov(fit), error = function(e) NULL)
+  k <- length(coef(fit))
+  if (!is.matrix(V) || !all(dim(V) == c(k, k)) ||
+      any(!is.finite(V)) || any(diag(V) <= 0) ||
+      !isSymmetric(unname(V), tol = 1e-8)) return(FALSE)
+
+  tryCatch({
+    chol((V + t(V)) / 2)
+    TRUE
+  }, error = function(e) FALSE)
+}
+
+fit_arma <- function(y, p, q) {
+  reasons <- character()
+  for (method in c("ML", "CSS-ML")) {
+    fit <- tryCatch(
+      stats::arima(
+        y, order = c(p, 0, q), include.mean = TRUE,
+        method = method, transform.pars = TRUE,
+        optim.control = list(maxit = 1000)
+      ),
+      error = function(e) e
+    )
+
+    reason <- if (inherits(fit, "error")) {
+      conditionMessage(fit)
+    } else if (!isTRUE(fit$code == 0) ||
+               !is.finite(fit$loglik) || any(!is.finite(coef(fit)))) {
+      "Optimisation failed"
+    } else if (!valid_covariance(fit)) {
+      "Invalid coefficient covariance"
+    } else {
+      fit$estimation_method <- method
+      fit$retry_reason <- if (length(reasons)) reasons[1] else "None"
+      return(fit)
+    }
+    reasons <- c(reasons, paste(method, reason, sep = ": "))
+  }
+
+  stop(sprintf("ARMA(%d,%d) failed both checks. %s",
+               p, q, paste(reasons, collapse = " / ")))
+}
+
+arma_fits <- list()
+arma_summary <- vector("list", nrow(model_grid))
+for (i in seq_len(nrow(model_grid))) {
+  p <- model_grid$p[i]
+  q <- model_grid$q[i]
+  model_name <- sprintf("ARMA(%d,%d)", p, q)
+  fit <- fit_arma(r_train, p, q)
+  ll <- logLik(fit)
+  k <- attr(ll, "df")
+  stopifnot(nobs(fit) == n_train, k == p + q + 2)
+  arma_fits[[model_name]] <- fit
+  arma_summary[[i]] <- data.frame(
+    Model = model_name, p = p, q = q, Parameters = k,
+    LogLik = as.numeric(ll), AIC = AIC(fit), SBIC = BIC(fit),
+    HQIC = -2 * as.numeric(ll) + 2 * k * log(log(n_train)),
+    Method = fit$estimation_method, Retry_Reason = fit$retry_reason,
+    Status = "Converged"
+  )
+}
+arma_results <- bind_rows(arma_summary)
+stopifnot(nrow(arma_results) == nrow(model_grid))
+save_table(arma_results, "arma_results")
+saveRDS(arma_fits, file.path(models_dir, "03_arma_candidates.rds"))
+```
+
+```{r}
+#| label: tbl-fit-status
+#| tbl-cap: "Estimation methods and numerical checks"
+
+kable(count(arma_results, Method, Retry_Reason, name = "Fits"),
+      col.names = c("Method", "Reason for retry", "Models"))
+retries <- arma_results$Model[arma_results$Method == "CSS-ML"]
+```
+
+All `r nrow(arma_results)` specifications passed the numerical checks. `r if (length(retries)) paste("Alternative starting values were needed for", paste0(paste(retries, collapse = ", "), ".")) else "No retries were needed."`
+
+## Sensitivity to starting values
+
+A larger ARMA specification can reproduce a smaller one by setting its extra coefficient to zero. Its maximised log likelihood should therefore be at least as high on the same sample. We flag any fit that falls below either immediate smaller model by more than $10^{-5}$ log-likelihood units.
+
+```{r}
+#| label: tbl-nested
+#| tbl-cap: "Fits below a nested alternative. The gap is the smaller model's log likelihood minus the larger model's."
+
+ll_grid <- setNames(arma_results$LogLik, arma_results$Model)
+nested_check <- bind_rows(lapply(seq_len(nrow(arma_results)), function(i) {
+  row <- arma_results[i, ]
+  p <- row$p
+  q <- row$q
+  smaller <- c(if (p > 0) sprintf("ARMA(%d,%d)", p - 1, q),
+               if (q > 0) sprintf("ARMA(%d,%d)", p, q - 1))
+  if (!length(smaller)) return(NULL)
+  best <- smaller[which.max(ll_grid[smaller])]
+  data.frame(Model = row$Model, Smaller = best,
+             Gap = unname(ll_grid[best]) - row$LogLik)
+})) %>% filter(Gap > 1e-5)
+kable(nested_check, digits = 4, row.names = FALSE)
+```
+
+The check flags **`r nrow(nested_check)` fits**. Convergence and usable standard errors alone cannot establish a global optimum. We keep the same two-stage fitting rule across the grid and interpret the rankings as comparisons of the solutions obtained.
+
+## Information criteria
+
+For log likelihood $\ell$ and $T$ observations, each criterion takes the form $-2\ell + ck$. The penalty $c$ is $2$ for AIC, $\ln T$ for SBIC and $2\ln\ln T$ for HQIC. Smaller values are preferred. The count $k=p+q+2$ includes the mean and innovation variance alongside the $p+q$ lag coefficients.
+
+```{r}
+#| label: tbl-preferred-arma-models
+#| tbl-cap: "Preferred ARMA specifications by information criteria"
+
+# Retain successfully estimated models
+valid_models <- arma_results %>%
+  filter(Status == "Converged")
+
+# Identify preferred model under each criterion
+best_models <- bind_rows(
+
+  valid_models %>%
+    slice_min(AIC, n = 1, with_ties = FALSE) %>%
+    mutate(Criterion = "AIC"),
+
+  valid_models %>%
+    slice_min(SBIC, n = 1, with_ties = FALSE) %>%
+    mutate(Criterion = "SBIC"),
+
+  valid_models %>%
+    slice_min(HQIC, n = 1, with_ties = FALSE) %>%
+    mutate(Criterion = "HQIC")
+
+) %>%
+  select(Criterion, Model, AIC, SBIC, HQIC)
+
+kable(
+  best_models,
+  digits = 2,
+  row.names = FALSE
+)
+```
+
+AIC favours **`r best_models$Model[1]`**, SBIC favours **`r best_models$Model[2]`** and HQIC favours **`r best_models$Model[3]`**. The stronger SBIC penalty makes the constant mean competitive despite its lower likelihood. We next check how much dependence remains after estimation.
+
+# Residual diagnostics
+
+## Serial correlation
+
+For each model we apply the Ljung–Box test to the residuals at orders $m=11,\ldots,30$. The null is zero autocorrelation through order $m$. We use $m-p-q$ degrees of freedom, so the first order leaves at least one degree of freedom even for ARMA(5,5).
+
+We require all 20 p-values to exceed 0.05 for a standalone model to pass. These tests share lags, and time-varying variance can distort their nominal p-values. This is a conservative screening rule for accepting a model. It does not provide a single joint test at 5%.
+
+```{r}
+# Extract residual correlograms and Ljung–Box statistics
+extract_residual_cor <- function(fit, p, q, model_name) {
+
+  e <- as.numeric(residuals(fit))
+
+  stopifnot(
+    length(e) == length(r_train),
+    all(is.finite(e))
+  )
+
+  # Residual ACF and PACF up to lag 30
+  acf_values <- as.numeric(
+    acf(e, lag.max = 30, plot = FALSE)$acf
+  )[-1]
+
+  pacf_values <- as.numeric(
+    pacf(e, lag.max = 30, plot = FALSE)$acf
+  )
+
+  # Common Ljung–Box evaluation lags
+  lags <- 11:30
+
+  do.call(rbind, lapply(lags, function(m) {
+
+    lb <- Box.test(
+      e,
+      lag = m,
+      type = "Ljung-Box",
+      fitdf = p + q
+    )
+
+    data.frame(
+      Model = model_name,
+      Lag = m,
+      ACF = acf_values[m],
+      PACF = pacf_values[m],
+      Q_Statistic = as.numeric(lb$statistic),
+      P_Value = lb$p.value
+    )
+  }))
+}
+
+# Retain converged specifications
+valid_models <- arma_results %>%
+  filter(Status == "Converged")
+
+# Conduct residual diagnostics for all 36 ARMA models
+residual_correlograms <- bind_rows(
+  lapply(seq_len(nrow(valid_models)), function(i) {
+
+    model <- valid_models[i, ]
+
+    extract_residual_cor(
+      fit = arma_fits[[model$Model]],
+      p = model$p,
+      q = model$q,
+      model_name = model$Model
+    )
+  })
+)
+
+# Verify diagnostic completeness
+stopifnot(
+  nrow(residual_correlograms) == 36 * 20,
+  all(is.finite(residual_correlograms$P_Value))
+)
+```
+
+```{r}
+# Summarise residual diagnostic performance
+diagnostic_results <- residual_correlograms %>%
+  group_by(Model) %>%
+  summarise(
+    Non_Rejected = sum(P_Value > 0.05),
+    Rejected = sum(P_Value <= 0.05),
+    Pass_White_Noise = all(P_Value > 0.05),
+    Rate = 100 * mean(P_Value > 0.05),
+    LB15 = P_Value[Lag == 15],
+    LB20 = P_Value[Lag == 20],
+    LB30 = P_Value[Lag == 30],
+    .groups = "drop"
+  ) %>%
+  left_join(
+    valid_models %>%
+      transmute(
+        Model,
+        Complexity = p + q,
+        AIC,
+        SBIC,
+        HQIC
+      ),
+    by = "Model"
+  ) %>%
+  arrange(
+    desc(Non_Rejected),
+    Complexity,
+    SBIC
+  )
+
+# Verify all candidate models are represented
+stopifnot(nrow(diagnostic_results) == 36)
+
+save_table(best_models, "arma_best_models")
+```
+
+```{r}
+#| label: tbl-residual
+#| tbl-cap: "The six models with the most non-rejections, with selected Ljung–Box p-values"
+
+kable(head(select(diagnostic_results, Model, Non_Rejected, LB15, LB20, LB30)),
+      digits = 4, col.names = c("Model", "Non-rejections", "Lag 15", "Lag 20", "Lag 30"))
+```
+
+**`r sum(diagnostic_results$Pass_White_Noise)` of `r nrow(diagnostic_results)` models pass the full screen.** Even the highest count is only `r max(diagnostic_results$Non_Rejected)` out of 20. A more flexible mean equation alone leaves substantial evidence of residual dependence.
+
+```{r}
+#| label: fig-residual-correlograms
+#| fig-cap: "Residual correlations for the three information-criterion winners and the largest candidate."
+#| fig-height: 8
+
+residual_models <- c("ARMA(0,0)", "ARMA(2,3)", "ARMA(5,4)", "ARMA(5,5)")
+residual_acf_pacf <- bind_rows(lapply(residual_models, function(model) {
+  mutate(correlations(residuals(arma_fits[[model]])), Model = model)
+}))
+p_residual_cor <- cor_plot(residual_acf_pacf) +
+  facet_grid(Model ~ Function) +
+  labs(title = "Dependence remaining after mean estimation")
+show_chart(p_residual_cor, "residual_correlograms", 8)
+```
+
+## Coefficients and the constant mean
+
+We inspect six fits in more detail. ARMA(1,1) is a simple mixed model, ARMA(3,2) is a close alternative to ARMA(2,3), and ARMA(5,5) provides a high-order comparison alongside the three criterion winners.
+
+The approximate coefficient tests use model-based standard errors and a Student reference distribution with $T-(p+q+1)$ degrees of freedom. The tests are exploratory because the variance assumption is restrictive and we have examined many specifications.
+
+```{r}
+# Select competitive specifications for coefficient testing
+coefficient_models <- c(
+  "ARMA(0,0)",
+  "ARMA(1,1)",
+  "ARMA(2,3)",
+  "ARMA(3,2)",
+  "ARMA(5,4)",
+  "ARMA(5,5)"
+)
+
+stopifnot(all(coefficient_models %in% names(arma_fits)))
+
+# Extract coefficient estimates and approximate t-tests
+extract_coefficients <- function(fit, model_name) {
+
+  estimates <- coef(fit)
+  if (!valid_covariance(fit)) {
+    stop(model_name, ": invalid covariance. Re-run the estimation grid.")
+  }
+  se <- sqrt(diag(vcov(fit)))
+
+  stopifnot(
+    all(is.finite(se)),
+    all(se > 0)
+  )
+
+  # Approximate degrees of freedom
+  df <- nobs(fit) - length(estimates)
+
+  t_values <- estimates / se
+  p_values <- 2 * pt(-abs(t_values), df = df)
+
+  data.frame(
+    Model = model_name,
+    Parameter = names(estimates),
+    Estimate = as.numeric(estimates),
+    SE = as.numeric(se),
+    t_Statistic = as.numeric(t_values),
+    P_Value = as.numeric(p_values),
+    Sig_5 = ifelse(p_values < 0.05, "Yes", "No"),
+    Sig_10 = ifelse(p_values < 0.10, "Yes", "No")
+  )
+}
+
+# Consolidate coefficient results
+coefficient_results <- bind_rows(
+  lapply(coefficient_models, function(model_name) {
+    extract_coefficients(
+      arma_fits[[model_name]],
+      model_name
+    )
+  })
+)
+
+# Identify AR and MA lag coefficients
+coefficient_results <- coefficient_results %>%
+  mutate(
+    Is_Lag = grepl(
+      "^(ar|ma)[0-9]+$",
+      Parameter
+    )
+  )
+```
+
+```{r}
+#| label: tbl-coefficient-significance-summary
+#| tbl-cap: "Summary of individual ARMA coefficient significance"
+
+significance_summary <- coefficient_results %>%
+  group_by(Model) %>%
+  summarise(
+    Lag_Coefficients = sum(Is_Lag),
+    Significant_5 = sum(Is_Lag & Sig_5 == "Yes"),
+    Significant_10 = sum(Is_Lag & Sig_10 == "Yes"),
+    .groups = "drop"
+  )
+
+significance_summary$Model <- factor(
+  significance_summary$Model,
+  levels = coefficient_models
+)
+
+significance_summary <- significance_summary %>%
+  arrange(Model)
+
+kable(
+  significance_summary,
+  row.names = FALSE,
+  col.names = c(
+    "Model",
+    "Lag Coefficients",
+    "Significant at 5%",
+    "Significant at 10%"
+  )
+)
+```
+
+```{r}
+#| label: tbl-means
+#| tbl-cap: "Estimated means in percentage units and two-sided tests against zero"
+
+mean_tests <- coefficient_results %>%
+  filter(Parameter == "intercept") %>%
+  select(Model, Estimate, SE, P_Value)
+kable(mean_tests, digits = 4,
+      col.names = c("Model", "Mean (%)", "Standard error", "p-value"))
+```
+
+The constant-mean estimate is **`r round(mean_tests$Estimate[1], 4)`% per day** ($p = `r round(mean_tests$P_Value[1], 3)`$). The data provide little evidence of a nonzero mean under this specification. That makes a zero-mean benchmark worth testing under changing volatility. It does not establish that the true mean is exactly zero.
+
+## Stationarity and invertibility
+
+The roots of $1-\sum_i \phi_i z^i$ and $1+\sum_j \theta_j z^j$ must lie outside the unit circle for a stationary AR component and an invertible MA component. ARMA(0,0) has neither polynomial to check.
+
+```{r}
+#| label: tbl-characteristic-roots
+#| tbl-cap: "Stationarity and invertibility verification of competing ARMA models"
+
+# Calculate characteristic roots
+check_roots <- function(fit, model_name) {
+
+  estimates <- coef(fit)
+
+  # Extract AR and MA coefficients
+  ar_coef <- estimates[
+    grepl("^ar[0-9]+$", names(estimates))
+  ]
+
+  ma_coef <- estimates[
+    grepl("^ma[0-9]+$", names(estimates))
+  ]
+
+  # Compute AR characteristic roots
+  ar_roots <- if (length(ar_coef) > 0) {
+    polyroot(c(1, -as.numeric(ar_coef)))
+  } else {
+    complex(0)
+  }
+
+  # Compute MA characteristic roots
+  ma_roots <- if (length(ma_coef) > 0) {
+    polyroot(c(1, as.numeric(ma_coef)))
+  } else {
+    complex(0)
+  }
+
+  # Minimum root moduli
+  min_ar <- if (length(ar_roots) > 0) {
+    min(Mod(ar_roots))
+  } else {
+    NA_real_
+  }
+
+  min_ma <- if (length(ma_roots) > 0) {
+    min(Mod(ma_roots))
+  } else {
+    NA_real_
+  }
+
+  data.frame(
+    Model = model_name,
+    Min_AR_Root = min_ar,
+    Min_MA_Root = min_ma,
+    Stationary = ifelse(
+      is.na(min_ar) | min_ar > 1,
+      "Yes", "No"
+    ),
+    Invertible = ifelse(
+      is.na(min_ma) | min_ma > 1,
+      "Yes", "No"
+    )
+  )
+}
+stopifnot(all(coefficient_models %in% names(arma_fits)))
+
+root_results <- bind_rows(
+  lapply(coefficient_models, function(model_name) {
+    check_roots(
+      arma_fits[[model_name]],
+      model_name
+    )
+  })
+)
+
+kable(
+  root_results,
+  digits = 4,
+  row.names = FALSE,
+  col.names = c(
+    "Model",
+    "Min. AR Root",
+    "Min. MA Root",
+    "Stationary",
+    "Invertible"
+  )
+)
+```
+
+The smallest AR and MA root moduli for ARMA(5,4) are `r round(root_results$Min_AR_Root[5], 4)` and `r round(root_results$Min_MA_Root[5], 4)`. Both lie close to one. Small numerical changes can affect coefficient inference, so we give little weight to individual significance counts in this fit.
+
+## Residual distribution
+
+The Jarque–Bera statistic measures departures from normal skewness and kurtosis. Its conventional reference distribution assumes independent observations, so we use the p-values as descriptive diagnostics.
+
+```{r}
+#| label: tbl-arma-residual-normality
+#| tbl-cap: "Jarque–Bera normality diagnostics for standalone ARMA residuals"
+
+# Calculate the unadjusted-moment JB statistic used in Notebook 01.
+# This is a marginal residual normality check, not a test for iid errors.
+jarque_bera_residuals <- function(fit, model_name) {
+  e <- as.numeric(residuals(fit))
+  stopifnot(length(e) == length(r_train), all(is.finite(e)))
+
+  centred <- e - mean(e)
+  m2 <- mean(centred^2)
+  stopifnot(is.finite(m2), m2 > 0)
+  skewness <- mean(centred^3) / m2^(3 / 2)
+  excess_kurtosis <- mean(centred^4) / m2^2 - 3
+  n <- length(e)
+  statistic <- n / 6 * (skewness^2 + excess_kurtosis^2 / 4)
+  p_value <- pchisq(statistic, df = 2, lower.tail = FALSE)
+
+  data.frame(
+    Model = model_name,
+    Observations = n,
+    Skewness = skewness,
+    Excess_Kurtosis = excess_kurtosis,
+    JB_Statistic = statistic,
+    P_Value = p_value,
+    Reject_5pct = p_value < 0.05
+  )
+}
+
+residual_normality <- dplyr::bind_rows(
+  lapply(valid_models$Model, function(model_name) {
+    jarque_bera_residuals(arma_fits[[model_name]], model_name)
+  })
+)
+
+stopifnot(
+  nrow(residual_normality) == 36,
+  all(is.finite(residual_normality$JB_Statistic)),
+  all(is.finite(residual_normality$P_Value)),
+  all(residual_normality$Observations == length(r_train))
+)
+
+normality_display <- residual_normality %>%
+  filter(Model %in% coefficient_models) %>%
+  mutate(Model = factor(Model, levels = coefficient_models)) %>%
+  arrange(Model) %>%
+  transmute(
+    Model,
+    Skewness,
+    Excess_Kurtosis,
+    JB_Statistic,
+    P_Value = format.pval(P_Value, digits = 4, eps = 0.0001),
+    Decision = ifelse(Reject_5pct, "Reject", "Do not reject")
+  )
+
+knitr::kable(
+  normality_display,
+  digits = 4,
+  row.names = FALSE,
+  col.names = c("Model", "Skewness", "Excess kurt.", "JB", "p-value", "5% decision")
+)
+```
+
+The nominal test rejects marginal normality in `r sum(residual_normality$Reject_5pct)` of 36 fits. Changes in volatility can produce heavy tails even when innovations are conditionally normal. We examine squared residuals to assess whether their magnitude varies systematically over time.
+
+# Does volatility still cluster?
+
+We carry the constant mean, ARMA(2,3), ARMA(3,2), ARMA(5,4) and the high-order comparator ARMA(5,5) into the variance diagnostics. ARMA(1,1) improved on the constant mean under AIC but failed every residual test, and none of the three criteria ranked it first.
+
+```{r}
+#| label: fig-residual-series
+#| fig-height: 7
+#| fig-cap: "The same periods of large shocks are visible across the five mean specifications."
+
+retained_models <- c(
+  "ARMA(0,0)",
+  "ARMA(2,3)",
+  "ARMA(3,2)",
+  "ARMA(5,4)",
+  "ARMA(5,5)"
+)
+
+# Verify fitted models are available
+stopifnot(
+  all(retained_models %in% names(arma_fits))
+)
+
+# Extract residuals from each model
+residual_data <- bind_rows(
+  lapply(retained_models, function(model_name) {
+
+    e <- as.numeric(
+      residuals(arma_fits[[model_name]])
+    )
+
+    stopifnot(
+      length(e) == nrow(ftse_train),
+      all(is.finite(e))
+    )
+
+    data.frame(
+      Date = ftse_train$date,
+      Model = model_name,
+      Residual = e,
+      Squared_Residual = e^2
+    )
+  })
+)
+
+# Preserve model ordering
+residual_data$Model <- factor(
+  residual_data$Model,
+  levels = retained_models
+)
+
+p_residuals <- ggplot(residual_data, aes(Date, Residual)) +
+  geom_line(colour = "#16365C", linewidth = 0.3) +
+  facet_wrap(~ Model, ncol = 1) +
+  labs(title = "Residuals from fitted mean equations", x = NULL, y = "Residual (%)")
+show_chart(p_residuals, "residual_series")
+```
+
+```{r}
+#| label: fig-squared-residual-acf
+#| fig-height: 7
+#| fig-cap: "Autocorrelation of squared residuals over the first 30 lags."
+
+squared_residual_acf <- bind_rows(lapply(retained_models, function(model) {
+  e <- residuals(arma_fits[[model]])
+  data.frame(Model = model, Lag = seq_len(max_lag),
+             ACF = as.numeric(acf(e^2, max_lag, plot = FALSE)$acf)[-1])
+}))
+p_squared <- cor_plot(rename(squared_residual_acf, Correlation = ACF)) +
+  facet_wrap(~ Model, ncol = 1) +
+  labs(title = "Persistence in squared residuals")
+show_chart(p_squared, "squared_residual_acf")
+```
+
+The squared residuals remain positively autocorrelated across the five models. Adding AR and MA terms changes the predicted return, but large shocks still tend to occur in clusters.
+
+## Squared-residual and ARCH tests
+
+The Ljung–Box test on squared residuals checks for serial correlation in shock size. Engle's ARCH-LM test regresses squared residuals on a constant and their first $m$ lags. Under the null that all lag coefficients are zero, the statistic $(T-m)R^2$ has an asymptotic $\chi^2_m$ reference distribution.
+
+We apply both tests at orders 5, 10, 20 and 30. For squared residuals we use $m$ degrees of freedom in the Ljung–Box test.
+
+```{r}
+#| label: tbl-variance-tests
+#| tbl-cap: "Largest p-value over the four orders for each test and mean specification"
+
+# Lag orders for squared residual diagnostics
+test_lags <- c(5, 10, 20, 30)
+
+# Conduct Ljung–Box tests on squared residuals
+squared_lb_results <- bind_rows(
+  lapply(retained_models, function(model_name) {
+
+    e_squared <- residual_data %>%
+      filter(as.character(Model) == model_name) %>%
+      pull(Squared_Residual)
+
+    stopifnot(
+      length(e_squared) == length(r_train),
+      all(is.finite(e_squared))
+    )
+
+    bind_rows(
+      lapply(test_lags, function(m) {
+
+        lb <- Box.test(
+          e_squared,
+          lag = m,
+          type = "Ljung-Box",
+          fitdf = 0
+        )
+
+        data.frame(
+          Model = model_name,
+          Lag = m,
+          Q_Statistic = as.numeric(lb$statistic),
+          DF = as.numeric(lb$parameter),
+          P_Value = lb$p.value,
+          Decision = ifelse(
+            lb$p.value < 0.05,
+            "Reject H0",
+            "Fail to reject H0"
+          )
+        )
+      })
+    )
+  })
+)
+
+# Verify diagnostic completeness
+stopifnot(
+  nrow(squared_lb_results) ==
+    length(retained_models) * length(test_lags),
+  all(is.finite(squared_lb_results$P_Value))
+)
+# Implement Engle's ARCH-LM test
+arch_lm_test <- function(e, m) {
+
+  stopifnot(
+    length(e) > m + 1,
+    all(is.finite(e))
+  )
+
+  # Calculate squared residuals
+  e_squared <- e^2
+
+  # Construct current and lagged squared residuals
+  lag_matrix <- embed(
+    e_squared,
+    m + 1
+  )
+
+  # Prepare auxiliary regression data
+  regression_data <- as.data.frame(
+    lag_matrix[, -1, drop = FALSE]
+  )
+
+  names(regression_data) <- paste0(
+    "lag", seq_len(m)
+  )
+
+  regression_data$Squared_Residual <- lag_matrix[, 1]
+
+  # Estimate auxiliary regression
+  auxiliary_model <- lm(
+    Squared_Residual ~ .,
+    data = regression_data
+  )
+
+  # Effective sample size and R-squared
+  T_m <- nobs(auxiliary_model)
+  R_squared <- summary(auxiliary_model)$r.squared
+
+  # Calculate LM statistic and p-value
+  LM <- T_m * R_squared
+
+  p_value <- pchisq(
+    LM,
+    df = m,
+    lower.tail = FALSE
+  )
+
+  data.frame(
+    Lag = m,
+    Observations = T_m,
+    LM_Statistic = LM,
+    DF = m,
+    P_Value = p_value,
+    Decision = ifelse(
+      p_value < 0.05,
+      "Reject H0",
+      "Fail to reject H0"
+    )
+  )
+}
+
+# Conduct ARCH-LM tests for all retained models
+arch_lm_results <- bind_rows(
+  lapply(retained_models, function(model_name) {
+
+    e <- residual_data %>%
+      filter(as.character(Model) == model_name) %>%
+      pull(Residual)
+
+    stopifnot(
+      length(e) == length(r_train),
+      all(is.finite(e))
+    )
+
+    bind_rows(
+      lapply(test_lags, function(m) {
+
+        result <- arch_lm_test(e, m)
+
+        result$Model <- model_name
+        result
+      })
+    )
+  })
+) %>%
+  select(
+    Model,
+    Lag,
+    Observations,
+    LM_Statistic,
+    DF,
+    P_Value,
+    Decision
+  )
+
+# Verify diagnostic completeness
+stopifnot(
+  nrow(arch_lm_results) ==
+    length(retained_models) * length(test_lags),
+  all(is.finite(arch_lm_results$P_Value))
+)
+
+variance_checks <- inner_join(
+  squared_lb_results %>% group_by(Model) %>% summarise(LB = max(P_Value)),
+  arch_lm_results %>% group_by(Model) %>% summarise(ARCH = max(P_Value)),
+  by = "Model"
+) %>% mutate(across(c(LB, ARCH), ~format.pval(.x, eps = 0.0001)))
+kable(variance_checks, col.names = c("Mean model", "Squared Ljung–Box", "ARCH-LM"))
+```
+
+Even the largest p-value for each test is below 0.0001. All five mean equations leave strong evidence of conditional heteroskedasticity. This gives a direct reason to model volatility alongside the conditional mean.
+
+# Mean equations for joint estimation
+
+```{r}
+#| label: tbl-mean-comparison
+#| tbl-cap: "Lag significance at 5% and residual test results for the six detailed comparisons"
+
+selection_models <- coefficient_models
+model_comparison <- diagnostic_results %>%
+  filter(Model %in% selection_models) %>%
+  left_join(
+    significance_summary %>%
+      mutate(Model = as.character(Model)) %>%
+      select(
+        Model,
+        Lag_Coefficients,
+        Significant_5
+      ),
+    by = "Model"
+  ) %>%
+  mutate(
+    Significant = ifelse(
+      Lag_Coefficients == 0,
+      "N/A",
+      paste0(Significant_5, "/", Lag_Coefficients)
+    ),
+    Model = factor(Model, levels = selection_models)
+  ) %>%
+  arrange(Model)
+
+# Verify comparison completeness
+stopifnot(nrow(model_comparison) == length(selection_models))
+
+kable(select(model_comparison, Model, AIC, SBIC, HQIC, Significant, Non_Rejected),
+      digits = 2, col.names = c("Model", "AIC", "SBIC", "HQIC",
+                                "Significant lags", "LB passes (of 20)"))
+```
+
+The information criteria suggest different starting points for joint estimation.
+
+- **ARMA(0,0)** is the SBIC choice. We compare its estimated mean with a separate zero-mean specification.
+- **ARMA(2,3)** minimises HQIC. **ARMA(3,2)** has the same parameter count and an HQIC only `r round(model_comparison$HQIC[4] - model_comparison$HQIC[3], 2)` higher. Both pass `r model_comparison$Non_Rejected[3]` of 20 residual checks.
+- **ARMA(5,4)** minimises AIC but passes only `r model_comparison$Non_Rejected[5]` of 20 residual checks. We retain it to see whether its apparent fit advantage survives joint estimation.
+
+**ARMA(5,5)** has the most residual non-rejections but still fails the full screen. Its ten lag coefficients, sensitivity to starting values and lack of a criterion win make it useful as a diagnostic comparison only.
+
+```{r}
+#| label: export-diagnostics
+
+arma_diagnostic_handoff <- model_comparison %>%
+  mutate(Model = as.character(Model)) %>%
+  filter(Model %in% retained_models) %>%
+  select(Model, Significant, Non_Rejected, Pass_White_Noise) %>%
+  left_join(
+    residual_normality %>%
+      transmute(Model, JB_P_Value = P_Value),
+    by = "Model"
+  ) %>%
+  left_join(
+    arch_lm_results %>%
+      filter(Lag == 5) %>%
+      transmute(Model, ARCH_LM5_P_Value = P_Value),
+    by = "Model"
+  ) %>%
+  mutate(Model = factor(Model, levels = retained_models)) %>%
+  arrange(Model)
+
+
+stopifnot(nrow(arma_diagnostic_handoff) == length(retained_models),
+          !anyNA(arma_diagnostic_handoff))
+
+save_table(residual_normality, "residual_normality")
+save_table(arma_diagnostic_handoff, "arma_diagnostic_handoff")
+save_table(residual_correlograms, "residual_correlograms")
+save_table(diagnostic_results, "residual_diagnostics")
+save_table(coefficient_results, "coefficient_results")
+save_table(root_results, "characteristic_roots")
+save_table(model_comparison, "model_comparison")
+save_table(squared_residual_acf, "squared_residual_acf")
+save_table(squared_lb_results, "squared_residual_lb")
+save_table(arch_lm_results, "arch_lm_results")
+
+# Preserve the five fits examined for variance dependence, including the comparator.
+saveRDS(arma_fits[retained_models],
+        file.path(models_dir, "03_mean_model_shortlist.rds"))
+```
+
+**The mean remains an open question.** Notebook 04 re-estimates the candidate mean equations jointly with time-varying variance and examines standardised residuals. This separates the question of whether past returns help predict the next return from the stronger evidence that shock magnitudes persist.

@@ -1,0 +1,56 @@
+# Local R and RStudio state
+.Rproj.user/
+.Rhistory
+.RData
+.Ruserdata
+.Renviron
+.Renviron.*
+.Rapp.history
+*.Rproj.user
+
+# Local credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+.httr-oauth
+
+# Keep renv.lock, .Rprofile, renv/activate.R and renv/settings.json
+/renv/library/
+/renv/staging/
+/renv/cache/
+/renv/sandbox/
+/renv/local/
+/renv/cellar/
+/renv/python/
+/renv/lock/
+
+# Yahoo data, fitted objects and generated analysis outputs
+/data/raw/
+/data/processed/
+/outputs/
+
+# Rendered notebooks stay local until the publishing step
+/notebooks/*.html
+/notebooks/*.pdf
+/notebooks/*_files/
+/notebooks/*_cache/
+.quarto/
+_freeze/
+_site/
+*.knit.md
+*.utf8.md
+*.rmarkdown
+*.aux
+*.log
+*.out
+*.toc
+*.synctex.gz
+*.zip
+
+# Operating system files
+.DS_Store
+Thumbs.db
+desktop.ini
+~$*

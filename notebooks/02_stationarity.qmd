@@ -1,0 +1,539 @@
+---
+title: "02 - Stationarity and Unit Root Testing"
+subtitle: "FTSE 100 Return and Volatility Modelling"
+author: "Koh Chen Yang"
+format:
+  html:
+    theme: cosmo
+    html-math-method: mathml
+    toc: true
+    toc-title: "Contents"
+    toc-location: left
+    toc-depth: 2
+    number-sections: true
+    code-fold: true
+    code-summary: "Show R code"
+    code-tools: true
+    embed-resources: true
+  pdf:
+    documentclass: article
+    toc: true
+    toc-depth: 2
+    number-sections: true
+    geometry: margin=1in
+    fontsize: 11pt
+    colorlinks: true
+execute:
+  echo: true
+  warning: true
+  message: false
+fig-width: 10
+fig-height: 5
+fig-align: center
+editor: source
+---
+
+# Which series should we model?
+
+A persistent price level can look predictable even when daily price changes are difficult to forecast. We compare the FTSE 100 closing level $P_t$, its logarithm $\ln P_t$ and the percentage log return $R_t = 100\Delta\ln P_t$ to decide which series to use for ARMA modelling.
+
+# Chronological sample split
+
+We use the first 80% of returns for estimation and the remaining 20% for forecast evaluation. Notebook 01 described the full period. All charts and stationarity tests below use only the estimation period.
+
+```{r}
+#| label: setup
+#| message: false
+#| warning: false
+
+library(here)
+library(dplyr)
+library(ggplot2)
+library(knitr)
+library(urca)
+
+# Breusch–Godfrey diagnostics require lmtest
+stopifnot(requireNamespace("lmtest", quietly = TRUE))
+here::i_am("notebooks/02_stationarity.qmd")
+
+# Define directory paths
+processed_dir <- here("data", "processed")
+figures_dir <- here("outputs", "figures")
+tables_dir <- here("outputs", "tables")
+
+for (path in c(figures_dir, tables_dir)) {
+  dir.create(path, recursive = TRUE, showWarnings = FALSE)
+}
+
+processed_path <- file.path(processed_dir, "ftse_processed.rds")
+if (!file.exists(processed_path)) stop("Run Notebook 01 first.")
+ftse <- readRDS(processed_path)
+ftse_returns <- ftse %>% filter(!is.na(log_return))
+
+stopifnot(
+  !anyNA(ftse$date), all(diff(ftse$date) > 0),
+  all(is.finite(ftse$price) & ftse$price > 0),
+  is.na(ftse$log_return[1]), nrow(ftse_returns) == nrow(ftse) - 1L,
+  all(is.finite(ftse_returns$log_return))
+)
+```
+
+```{r}
+#| label: tbl-sample-partition
+#| tbl-cap: "Chronological 80:20 estimation and evaluation partition"
+
+n_total <- nrow(ftse_returns)
+n_train <- floor(0.80 * n_total)
+
+ftse_train <- ftse_returns %>% slice_head(n = n_train)
+ftse_test <- ftse_returns %>% slice_tail(n = n_total - n_train)
+
+# The first price is needed to calculate the first training return
+training_end <- max(ftse_train$date)
+ftse_train_prices <- ftse %>% filter(date <= training_end)
+
+p_train <- ftse_train_prices$price
+lp_train <- ftse_train_prices$log_price
+r_train <- ftse_train$log_return
+r_test <- ftse_test$log_return
+
+stopifnot(
+  nrow(ftse_train) + nrow(ftse_test) == n_total,
+  identical(c(ftse_train$date, ftse_test$date), ftse_returns$date),
+  nrow(ftse_train_prices) == nrow(ftse_train) + 1,
+  max(ftse_train$date) < min(ftse_test$date),
+  isTRUE(all.equal(
+    as.numeric(r_train),
+    100 * diff(lp_train),
+    tolerance = 1e-9
+  ))
+)
+
+sample_summary <- data.frame(
+  Sample = c("Estimation", "Evaluation", "Full Sample"),
+  Start = c(min(ftse_train$date), min(ftse_test$date), min(ftse_returns$date)),
+  End = c(max(ftse_train$date), max(ftse_test$date), max(ftse_returns$date)),
+  Observations = c(length(r_train), length(r_test), n_total),
+  Share = 100 * c(length(r_train), length(r_test), n_total) / n_total
+)
+
+kable(
+  sample_summary,
+  digits = 2,
+  row.names = FALSE,
+  col.names = c("Sample", "Start Date", "End Date", "Observations", "Share (%)")
+)
+```
+
+
+The first estimation return uses the preceding close on `r format(min(ftse$date), "%d %B %Y")`. This gives us **`r format(length(p_train), big.mark = ",")` prices** for **`r format(n_train, big.mark = ",")` returns**. The close on the last estimation date also serves as the starting price for the first evaluation return.
+
+```{r}
+#| label: export-sample-partition
+
+# Save the partition for all later notebooks
+saveRDS(
+  list(
+    estimation = ftse_train,
+    evaluation = ftse_test,
+    cutoff_date = training_end
+  ),
+  file.path(processed_dir, "ftse_sample_split.rds")
+)
+
+write.csv(
+  sample_summary,
+  file.path(tables_dir, "02_sample_summary.csv"),
+  row.names = FALSE
+)
+```
+
+# Persistence in prices and returns
+
+Weak stationarity requires a constant mean and finite, constant unconditional variance. The covariance between observations must depend only on their time separation. Conditional volatility can still change over time.
+
+```{r}
+#| label: fig-series-comparison
+#| fig-width: 10
+#| fig-height: 8
+#| fig-cap: "Index prices, log prices and log returns in the estimation sample"
+
+# Consistent theme for research visualisations
+theme_research <- theme_minimal(base_size = 12) +
+  theme(
+    plot.title = element_text(face = "bold", colour = "#16365C"),
+    strip.text = element_text(face = "bold", hjust = 0),
+    plot.subtitle = element_text(colour = "grey40"),
+    panel.grid.minor = element_blank(),
+    axis.title = element_text(face = "bold")
+  )
+
+series_comparison <- bind_rows(
+  data.frame(Date = ftse_train_prices$date, Value = p_train, Series = "Index Prices"),
+  data.frame(Date = ftse_train_prices$date, Value = lp_train, Series = "Logarithmic Prices"),
+  data.frame(Date = ftse_train$date, Value = r_train, Series = "Daily Log Returns (%)")
+)
+
+series_comparison$Series <- factor(
+  series_comparison$Series,
+  levels = c("Index Prices", "Logarithmic Prices", "Daily Log Returns (%)")
+)
+
+p_series <- ggplot(series_comparison, aes(x = Date, y = Value)) +
+  geom_line(colour = "#16365C", linewidth = 0.3) +
+  facet_wrap(~ Series, ncol = 1, scales = "free_y") +
+  scale_x_date(date_breaks = "3 years", date_labels = "%Y") +
+  labs(
+    title = "FTSE 100 Time Series Comparison",
+    subtitle = paste0("Estimation sample: ", format(min(ftse_train_prices$date), "%b %Y"),
+                      " – ", format(training_end, "%b %Y")),
+    x = NULL,
+    y = NULL
+  ) +
+  theme_research
+
+p_series
+
+ggsave(
+  file.path(figures_dir, "02_series_comparison.pdf"),
+  plot = p_series,
+  width = 10,
+  height = 8
+)
+```
+
+Taking logarithms compresses the price scale but leaves the long swings visible. First differencing the log price produces a series centred close to zero, with clusters of large movements.
+
+```{r}
+#| label: fig-acf-comparison
+#| fig-width: 10
+#| fig-height: 8
+#| fig-cap: "Autocorrelations of prices, log prices and returns in the estimation sample"
+
+acf_data <- function(x, series_name) {
+  result <- acf(x, lag.max = 30, plot = FALSE)
+  data.frame(
+    Lag = as.numeric(result$lag)[-1],
+    ACF = as.numeric(result$acf)[-1],
+    Series = series_name
+  )
+}
+
+acf_comparison <- bind_rows(
+  acf_data(p_train, "Index Prices"),
+  acf_data(lp_train, "Logarithmic Prices"),
+  acf_data(r_train, "Daily Log Returns")
+)
+
+acf_comparison$Series <- factor(
+  acf_comparison$Series,
+  levels = c("Index Prices", "Logarithmic Prices", "Daily Log Returns")
+)
+
+lag30 <- subset(acf_comparison, Lag == 30)$ACF
+
+p_acf <- ggplot(acf_comparison, aes(x = Lag, y = ACF)) +
+  geom_hline(yintercept = 0, colour = "grey50") +
+  geom_segment(
+    aes(xend = Lag, yend = 0),
+    colour = "#16365C",
+    linewidth = 0.7
+  ) +
+  facet_wrap(~ Series, ncol = 1, scales = "free_y") +
+  labs(
+    title = "Autocorrelation Comparison",
+    subtitle = "Each panel uses its own vertical scale",
+    x = "Lag (observations)",
+    y = "Autocorrelation"
+  ) +
+  theme_research
+
+p_acf
+
+ggsave(
+  file.path(figures_dir, "02_acf_comparison.pdf"),
+  plot = p_acf,
+  width = 10,
+  height = 8
+)
+```
+
+At lag 30, the sample autocorrelation is **`r sprintf("%.3f", lag30[1])`** for prices, **`r sprintf("%.3f", lag30[2])`** for log prices and **`r sprintf("%.3f", lag30[3])`** for returns. Slow decay alone cannot distinguish a unit root from a highly persistent stationary process.
+
+# Augmented Dickey–Fuller test
+
+## Specifications and lag selection
+
+The augmented Dickey–Fuller (ADF) test asks whether a series has a unit root. We estimate
+
+$$
+\Delta Y_t = a + bt + \gamma Y_{t-1} +
+\sum_{i=1}^{q} \delta_i \Delta Y_{t-i} + u_t.
+$$
+
+The unit-root null is $H_0: \gamma = 0$. We reject it in favour of $\gamma < 0$ when the statistic falls below the relevant Dickey–Fuller critical value. We use a **5% significance level** throughout.
+
+For prices and log prices, we fit a constant alone and a constant with a linear trend. For returns we use only a constant because the plot shows no sustained trend in the daily mean.
+
+We select the initial lag order by minimising BIC over 0 to 30 lags using the same observations for every candidate. We then refit using all available observations for that order. If the Breusch–Godfrey test detects residual serial correlation through lag 10, we add one lag at a time and retest, up to 30 lags.
+
+```{r}
+#| label: adf-lag-selection
+
+# Construct an ADF regression
+fit_adf_regression <- function(
+    y, q, type, start_lag = q
+) {
+
+  dy <- diff(y)
+
+  idx <- seq.int(start_lag + 1, length(dy))
+
+  regression_data <- data.frame(
+    dy = dy[idx],
+    y_lag = y[idx]
+  )
+
+  # Include deterministic trend if required
+  if (type == "trend") {
+    regression_data$trend <- idx + 1
+  }
+
+  # Include lagged differences
+  for (i in seq_len(q)) {
+    regression_data[[paste0("dy_lag", i)]] <-
+      dy[idx - i]
+  }
+
+  lm(dy ~ ., data = regression_data)
+}
+
+# Select initial lag order by SIC (BIC)
+select_adf_lag <- function(y, type, max_lags = 30) {
+
+  candidate_lags <- 0:max_lags
+
+  bic_values <- sapply(candidate_lags, function(q) {
+
+    model <- fit_adf_regression(
+      y, q, type,
+      start_lag = max_lags
+    )
+
+    BIC(model)
+  })
+
+  candidate_lags[which.min(bic_values)]
+}
+
+# Conduct ADF test with residual diagnostics
+run_adf <- function(y, type, max_lags = 30) {
+
+  q_bic <- select_adf_lag(y, type, max_lags)
+  q <- q_bic
+
+  repeat {
+
+    regression <- fit_adf_regression(y, q, type)
+
+    bg <- lmtest::bgtest(regression, order = 10)
+
+    # Stop when residual diagnostic passes
+    # or maximum lag order is reached
+    if (bg$p.value >= 0.05 || q == max_lags) {
+      break
+    }
+
+    q <- q + 1
+  }
+
+  test <- ur.df(
+    y,
+    type = type,
+    lags = q,
+    selectlags = "Fixed"
+  )
+
+  list(
+    test = test,
+    bic_lags = q_bic,
+    lags = q,
+    bg = bg
+  )
+}
+```
+
+## Test results
+
+```{r}
+#| label: tbl-adf-results
+#| tbl-cap: "ADF tests of the unit-root null in the estimation sample"
+
+series <- list(p_train, p_train, lp_train, lp_train, r_train)
+specs <- data.frame(
+  Series = c(rep("Index Prices", 2), rep("Log Prices", 2), "Log Returns"),
+  Specification = c(rep(c("Constant", "Constant + Trend"), 2), "Constant")
+)
+trend <- specs$Specification == "Constant + Trend"
+adf_fits <- Map(run_adf, series, ifelse(trend, "trend", "drift"))
+
+extract_adf <- function(
+    result, series, specification, tau
+) {
+
+  test <- result$test
+
+  statistic <- unname(test@teststat[1, tau])
+
+  cv_1 <- unname(test@cval[tau, "1pct"])
+  cv_5 <- unname(test@cval[tau, "5pct"])
+  cv_10 <- unname(test@cval[tau, "10pct"])
+
+  data.frame(
+    Series = series,
+    Specification = specification,
+    SIC_Lags = result$bic_lags,
+    Final_Lags = result$lags,
+    ADF = statistic,
+    CV_1pct = cv_1,
+    CV_5pct = cv_5,
+    CV_10pct = cv_10,
+    Decision = ifelse(
+      statistic < cv_5,
+      "Reject H0",
+      "Fail to reject H0"
+    )
+  )
+}
+
+adf_results <- bind_rows(Map(
+  extract_adf, adf_fits, specs$Series, specs$Specification,
+  ifelse(trend, "tau3", "tau2")
+))
+
+save_table <- function(x, name) {
+  write.csv(x, file.path(tables_dir, paste0("02_", name, ".csv")),
+            row.names = FALSE)
+}
+save_table(adf_results, "adf_results")
+
+kable(adf_results[, c("Series", "Specification", "SIC_Lags", "Final_Lags",
+                      "ADF", "CV_5pct", "Decision")],
+      digits = 4, row.names = FALSE,
+      col.names = c("Series", "Terms", "BIC lag", "Final lag",
+                    "ADF", "5% CV", "Decision"))
+```
+
+The closest decision is for the **index level with a trend**. Its ADF statistic of `r sprintf("%.4f", adf_results$ADF[2])` lies just above the 5% critical value of `r adf_results$CV_5pct[2]`. We therefore fail to reject a unit root at 5%, although we would reject at 10%. Both log-price specifications also fail to reject at 5%.
+
+The return statistic of `r round(adf_results$ADF[5], 2)` falls well below its critical value of `r adf_results$CV_5pct[5]`. This provides strong evidence against a unit root in daily returns.
+
+## Residual checks
+
+```{r}
+#| label: tbl-bg-results
+#| tbl-cap: "Breusch–Godfrey tests for residual serial correlation through lag 10"
+
+adf_diagnostics <- bind_rows(lapply(seq_along(adf_fits), function(i) {
+  bg <- adf_fits[[i]]$bg
+  data.frame(specs[i, ], LM = unname(bg$statistic),
+             DF = unname(bg$parameter), P_Value = bg$p.value,
+             Decision = ifelse(bg$p.value < 0.05,
+                               "Reject H0", "Fail to reject H0"))
+}))
+save_table(adf_diagnostics, "adf_diagnostics")
+kable(adf_diagnostics, digits = 4, row.names = FALSE,
+      col.names = c("Series", "Terms", "LM", "df", "p-value", "Decision"))
+```
+
+BIC initially selected zero lags in every regression. The residual checks led to one lag for prices, six for log prices and five for returns. All five final p-values exceed 0.05, ranging from `r sprintf("%.4f", min(adf_diagnostics$P_Value))` to `r sprintf("%.4f", max(adf_diagnostics$P_Value))`. The two price regressions are close to the 5% threshold. Since we used this diagnostic to choose the lags, it provides no independent confirmation of the specification. Conditional heteroskedasticity may remain.
+
+# Kwiatkowski–Phillips–Schmidt–Shin test
+
+The KPSS test starts from a stationary null. With a constant it tests stationarity around a fixed mean. Adding a trend allows the mean to follow a deterministic linear path. We match the deterministic terms used in each ADF regression.
+
+$$
+\mathrm{KPSS} = \frac{\sum_{t=1}^{T} S_t^2}{T^2 \hat{\sigma}_{LR}^2},
+\qquad S_t = \sum_{i=1}^{t} \hat{u}_i.
+$$
+
+Here $S_t$ accumulates residuals after removing the deterministic terms. We use the long bandwidth setting in `urca` to estimate the long-run variance $\hat{\sigma}_{LR}^2$. Large persistent deviations raise the statistic. We reject stationarity when it exceeds the critical value.
+
+```{r}
+#| label: tbl-kpss-results
+#| tbl-cap: "KPSS tests of level or trend stationarity in the estimation sample"
+
+kpss_fits <- Map(function(y, type) ur.kpss(y, type = type, lags = "long"),
+                 series, ifelse(trend, "tau", "mu"))
+
+extract_kpss <- function(test, series, specification) {
+
+  statistic <- as.numeric(test@teststat)
+
+  cv_1 <- unname(test@cval[1, "1pct"])
+  cv_5 <- unname(test@cval[1, "5pct"])
+  cv_10 <- unname(test@cval[1, "10pct"])
+
+  data.frame(
+    Series = series,
+    Specification = specification,
+    Bandwidth = test@lag,
+    KPSS = statistic,
+    CV_1pct = cv_1,
+    CV_5pct = cv_5,
+    CV_10pct = cv_10,
+    Decision = ifelse(
+      statistic > cv_5,
+      "Reject H0",
+      "Fail to reject H0"
+    )
+  )
+}
+
+kpss_results <- bind_rows(Map(
+  extract_kpss, kpss_fits, specs$Series, specs$Specification
+))
+save_table(kpss_results, "kpss_results")
+kable(kpss_results[, c("Series", "Specification", "Bandwidth", "KPSS",
+                       "CV_5pct", "Decision")],
+      digits = 4, row.names = FALSE,
+      col.names = c("Series", "Terms", "Bandwidth", "KPSS", "5% CV", "Decision"))
+```
+
+KPSS rejects both level and trend stationarity for prices and log prices. Even with a trend, the index statistic of `r round(kpss_results$KPSS[2], 4)` exceeds the critical value of `r kpss_results$CV_5pct[2]`. For returns, the statistic of `r round(kpss_results$KPSS[5], 4)` falls well below `r kpss_results$CV_5pct[5]`, so we retain level stationarity as a working assumption.
+
+# Implications for return modelling
+
+```{r}
+#| label: tbl-joint-stationarity
+#| tbl-cap: "Joint ADF–KPSS assessment at the 5% level"
+
+joint_results <- adf_results %>%
+  transmute(Series, Specification, ADF = Decision) %>%
+  left_join(
+    kpss_results %>%
+      transmute(
+        Series,
+        Specification,
+        KPSS = Decision
+      ),
+    by = c("Series", "Specification")
+  ) %>%
+  mutate(
+    Assessment = case_when(
+      ADF == "Reject H0" & KPSS == "Fail to reject H0" ~ "Stationarity supported",
+      ADF == "Fail to reject H0" & KPSS == "Reject H0" ~ "Non-stationarity supported",
+      ADF == "Reject H0" & KPSS == "Reject H0" ~ "Conflicting evidence",
+      TRUE ~ "Inconclusive"
+    )
+  )
+
+
+save_table(joint_results, "stationarity_summary")
+kable(joint_results %>% select(Series, Specification, Assessment),
+      row.names = FALSE)
+```
+
+**Both tests support treating log prices as $I(1)$ and daily log returns as $I(0)$.** The evidence favours non-stationarity in log prices and stationarity in their first difference. Multiplying that difference by 100 changes its units without changing its integration order.
+
+Notebook 03 therefore fits ARMA models directly to percentage log returns without further differencing. Stationarity alone does not establish that the conditional mean is zero or that past returns lack predictive value. We assess those questions through the mean models and subsequent forecast comparisons.

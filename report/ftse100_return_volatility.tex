@@ -1,0 +1,490 @@
+% Compile with pdfLaTeX from report/.
+\documentclass[11pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage{mathpazo}
+\usepackage[scaled=.91]{helvet}
+\usepackage{microtype}
+\usepackage[margin=28mm,top=26mm,bottom=27mm,footskip=14mm]{geometry}
+\usepackage{amsmath,booktabs,graphicx,xcolor,titlesec,fancyhdr}
+\graphicspath{{../outputs/figures/}}
+\definecolor{ink}{HTML}{162F45}
+\definecolor{accent}{HTML}{006C68}
+\usepackage[colorlinks=true,allcolors=accent,
+  pdftitle={Modelling and Forecasting FTSE 100 Returns and Volatility},
+  pdfauthor={Koh Chen Yang}]{hyperref}
+\linespread{1.08}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{.58em}
+\titleformat{\section}{\Large\bfseries\color{ink}}{\textcolor{accent}{\thesection}}{.65em}{}
+\titleformat{\subsection}{\large\bfseries\color{ink}}{\thesubsection}{.65em}{}
+\pagestyle{fancy}
+\fancyhf{}
+\renewcommand{\headrulewidth}{0pt}
+\renewcommand{\footrulewidth}{.3pt}
+\fancyfoot[L]{\small\sffamily\color{ink}FTSE 100 Returns and Volatility}
+\fancyfoot[R]{\small\sffamily\color{ink}\thepage}
+\begin{document}
+{\color{accent}\hrule height 1.4pt}
+\vspace{5mm}
+{\fontsize{24}{28}\selectfont\bfseries\color{ink}
+Modelling and Forecasting\\FTSE 100 Returns and Volatility\par}
+{\large\itshape An Empirical Evaluation of ARMA and GARCH-Family Models\par}
+\vspace{2mm}
+{\sffamily\small\textbf{Koh Chen Yang}\hfill December 2026\par}
+\vspace{2mm}
+{\color{ink}\hrule height .4pt}
+
+\vspace{3mm}
+{\small
+\noindent\textbf{\textcolor{accent}{Abstract}}\par
+This study compares one-day forecasts of FTSE 100 returns and variance using daily closing levels from January 2006 to October 2026. Across 1,051 evaluation days, the best return forecast reduces root mean squared error by just 0.09\% relative to forecasting zero. For variance, the zero-mean Student-\(t\) EGARCH(2,1) model selected on the estimation sample reduces mean squared error by 36.10\% relative to constant variance, using squared returns as a proxy. Its 0.45\% advantage over EGARCH(1,1) reverses when the losses for 11 April 2025 are omitted. Of 18 loss comparisons, only the three favouring EGARCH(2,1) over constant variance remain significant after Bonferroni adjustment. These exploratory results support updating daily risk estimates while leaving the choice among time-varying models open.\par}
+\vspace{2mm}
+{\color{accent}\hrule height .4pt}
+
+\section{Introduction}\label{sec:introduction}
+
+An index fund can face very different levels of risk on two days even when its expected return is close to zero on both. For the FTSE 100, how much do past returns tell us about the next day's return, and how much do they tell us about the size of the next day's move?
+
+The two questions are linked through the return forecast error. A volatility model uses past shocks to update its estimate of risk. What counts as a shock depends on how much of the return was predictable. The analysis therefore begins with autoregressive moving average (ARMA) models, which use past returns and forecast errors to predict the next return. It then revisits the strongest candidates alongside a zero-mean benchmark while allowing volatility to vary over time.
+
+The variance comparison asks whether a negative surprise has a different effect on subsequent risk from a positive surprise of the same size. Standard GARCH treats the two symmetrically. GJR-GARCH and exponential GARCH (EGARCH) allow the response to depend on the sign of the shock. Varying the EGARCH lag order tests how much earlier shocks add once the model accounts for the latest surprise and the previous variance estimate.
+
+A model can fit historical returns well yet offer little improvement in forecasting. To distinguish these outcomes, the study selects a specification on 4,204 returns and evaluates one-day forecasts on the next 1,051 trading days. The comparisons examine whether the same model leads under different measures of forecast error and how much its ranking depends on particular days. Prior inspection of the evaluation period limits the conclusions that can be drawn about future performance.
+
+\clearpage
+\section{Data and Empirical Properties}\label{sec:data}
+\subsection{Closing levels and return construction}
+
+The \href{https://finance.yahoo.com/quote/\%5EFTSE/history/}{Yahoo Finance FTSE 100 series} (ticker \textsf{\textasciicircum{}FTSE}) tracks the price index, so the returns exclude reinvested dividends. Two records lack closing levels, on 29 April 2011 and 22 December 2020. Dropping both without interpolation leaves 5,256 closes, rounded to two decimal places.
+
+Let \(P_t\) denote the closing level at observation \(t\). The percentage log return is
+\begin{equation}\label{eq:return}
+ r_t=100\log\left(\frac{P_t}{P_{t-1}}\right).
+\end{equation}
+Each return spans consecutive observed closes. Where a close is missing, the interval can cover more than one trading day.
+
+The chronological split assigns the first 80\% of returns to estimation (4 January 2006 to 24 August 2022) and the remaining 20\% to evaluation (25 August 2022 to 22 October 2026). The descriptive statistics and figures below cover the full sample. The stationarity tests and parameter estimates use the estimation period alone.
+
+\subsection{Distribution and volatility clustering}
+
+\begin{center}
+\includegraphics[width=.95\linewidth]{01_return_series.pdf}
+\parbox{.95\linewidth}{\small\refstepcounter{figure}\label{fig:returns}\textbf{Figure \thefigure.} Daily percentage log returns. The largest gain occurred in November 2008 and the largest loss in March 2020.}
+\end{center}
+
+The mean daily return was 0.012\%, with a standard deviation of 1.104\%. Returns ranged from \( -11.51\%\) on 12 March 2020 to \(9.38\%\) on 24 November 2008. Sample skewness was \( -0.434\) and excess kurtosis was \(10.448\).
+
+On 80 days, returns lay more than three standard deviations from the mean in either direction. A normal distribution with the same mean and variance would imply about 14 such days. Because volatility changes over time, this comparison alone cannot establish whether the shocks remain heavy-tailed after accounting for volatility.
+
+\clearpage
+\subsection{Dependence in returns and squared returns}
+
+At lag one, the sample autocorrelation is \( -0.032\) for returns and \(0.219\) for squared returns. Squared-return autocorrelations remain positive through lag 30 and peak at \(0.347\) at lag three. Large moves tend to follow other large moves, even when the direction of the next move is difficult to predict.
+
+\begin{center}
+\includegraphics[width=.86\linewidth]{01_acf_comparison.pdf}
+\parbox{.95\linewidth}{\small\refstepcounter{figure}\label{fig:acf}\textbf{Figure \thefigure.} Sample autocorrelations over 30 lags. The dashed lines are pointwise reference bounds. They do not account for changing volatility or multiple comparisons.}
+\end{center}
+
+\subsection{Stationarity in the estimation sample}
+
+The augmented Dickey--Fuller (ADF) test takes a unit root as its null (\hyperlink{df}{Dickey and Fuller, 1979}, \hyperlink{said}{Said and Dickey, 1984}). The KPSS test reverses the question by testing stationarity around a constant or trend (\hyperlink{kpss}{Kwiatkowski et al., 1992}).
+
+\begin{center}
+\refstepcounter{table}\label{tab:stationarity}
+{\small\textbf{Table \thetable.} Stationarity tests on the estimation sample\par}
+\small
+\begin{tabular*}{.95\linewidth}{@{\extracolsep{\fill}}llrrrrr@{}}
+\toprule
+Series & Deterministic terms & Lags & ADF & 5\% critical & KPSS & 5\% critical\\
+\midrule
+Index & Constant & 1 & $-2.365$ & $-2.86$ & 7.477 & 0.463\\
+Index & Constant and trend & 1 & $-3.404$ & $-3.41$ & 0.654 & 0.146\\
+Log index & Constant & 6 & $-2.159$ & $-2.86$ & 6.987 & 0.463\\
+Log index & Constant and trend & 6 & $-3.041$ & $-3.41$ & 0.633 & 0.146\\
+Log return & Constant & 5 & $-28.766$ & $-2.86$ & 0.032 & 0.463\\
+\bottomrule
+\end{tabular*}\par
+\parbox{.95\linewidth}{\footnotesize ADF lag selection starts with BIC over 0--30 lags on a common sample. Lags are added until the Breusch--Godfrey test through lag 10 no longer rejects at 5\%. The KPSS bandwidth is 30.}
+\end{center}
+
+At 5\%, ADF fails to reject a unit root in both price series, while KPSS rejects stationarity. The trend-adjusted index result is marginal (\(-3.404\) against \(-3.41\)). For returns, ADF rejects a unit root and KPSS does not reject stationarity. These results support modelling returns without further differencing. They leave open how their conditional variance changes over time.
+
+\clearpage
+\section{Conditional Mean Modelling}\label{sec:mean}
+\subsection{How much structure is there in daily returns?}
+
+Within the estimation period, the largest absolute return autocorrelation over the first 30 lags is just 0.048. Neither the autocorrelation nor the partial autocorrelation function shows a clear cutoff. To allow for several small effects acting together, the analysis compares all 36 combinations of autoregressive and moving-average orders from zero to five.
+
+For a daily percentage log return \(r_t\), the ARMA(\(p,q\)) equation follows \hyperlink{brooks}{Brooks (2014)}.
+\begin{equation}\label{eq:arma}
+ r_t-\mu=\sum_{i=1}^{p}\phi_i(r_{t-i}-\mu)
+       +\sum_{j=1}^{q}\theta_j\varepsilon_{t-j}+\varepsilon_t .
+\end{equation}
+The first sum captures dependence on past returns relative to their mean \(\mu\). The second captures dependence on past forecast errors. Every model estimates \(\mu\), so ARMA(0,0) forecasts a constant that can differ from zero.
+
+\subsection{Estimation and model comparison}
+
+Gaussian maximum likelihood fits each equation to the same 4,204 returns under a provisional assumption of constant innovation variance. The parameter count \(k=p+q+2\) includes the mean and variance. Each information criterion balances fit against complexity by adding a penalty to twice the negative log likelihood. The penalty per parameter increases from 2 for AIC to \(2\log\log T\) for HQIC and \(\log T\) for SBIC, where \(T=4{,}204\).
+
+\begin{center}
+\refstepcounter{table}\label{tab:arma}
+{\small\textbf{Table \thetable.} Selected ARMA fits on the estimation sample\par}
+\small
+\begin{tabular*}{.96\linewidth}{@{\extracolsep{\fill}}lrrrrr@{}}
+\toprule
+Model & \(k\) & AIC & HQIC & SBIC & Significant lags\\
+\midrule
+ARMA(0,0) & 2 & 13329.03 & 13333.51 & \textbf{13341.71} & --- \\
+ARMA(1,1) & 4 & 13318.50 & 13327.47 & 13343.88 & 2/2 \\
+ARMA(2,3) & 7 & 13300.13 & \textbf{13315.83} & 13344.53 & 5/5 \\
+ARMA(3,2) & 7 & 13300.53 & 13316.23 & 13344.93 & 5/5 \\
+ARMA(5,4) & 11 & \textbf{13293.87} & 13318.55 & 13363.66 & 9/9 \\
+ARMA(5,5) & 12 & 13300.84 & 13327.76 & 13376.97 & 8/10 \\
+\bottomrule
+\end{tabular*}\par
+\parbox{.96\linewidth}{\footnotesize Bold values are the minima across all 36 fits. The last column counts lag coefficients with nominal \(p<0.05\) using model-based standard errors. These tests are exploratory given the number of models examined and the constant-variance assumption.}
+\end{center}
+
+The criteria disagree about the value of extra lags. AIC favours ARMA(5,4), while SBIC favours the constant mean. HQIC selects ARMA(2,3), just 0.40 points ahead of ARMA(3,2). Both models use five lag coefficients and warrant further comparison.
+
+All fits converged. ARMA(5,5) required conditional sum-of-squares starting values after the first fit returned an invalid coefficient covariance matrix. Five fits, including ARMA(5,5), attained lower likelihoods than a nested model they could reproduce by setting one coefficient to zero. The rankings therefore compare the solutions obtained, with some uncertainty about the numerical optima.
+
+\clearpage
+\subsection{What remains in the forecast errors?}
+
+The \hyperlink{lb}{Ljung--Box (1978)} test checks whether residual autocorrelations through order \(m\) are jointly zero. Each fit is examined at orders \(m=11,\ldots,30\), using \(m-p-q\) degrees of freedom. Starting at 11 leaves at least one degree of freedom even for ARMA(5,5).
+
+None of the 36 fits passes the requirement that all 20 \(p\)-values exceed 0.05. These checks share many of the same lags, and changing variance can affect their calibration (\hyperlink{dalla}{Dalla et al., 2022}). The screen therefore has no single 5\% significance level. In particular, its outcome alone gives little guidance on whether to add more mean terms.
+
+The \hyperlink{jb}{Jarque--Bera (1987)} test rejects marginal normality for all 36 fits at the nominal 5\% level. A mixture of calm and volatile days can produce heavy tails even with conditionally Gaussian shocks. A more direct question is whether past squared forecast errors help explain the size of today's error.
+
+\begin{center}
+\refstepcounter{table}\label{tab:armadiag}
+{\small\textbf{Table \thetable.} Residual dependence under alternative mean equations\par}
+\small
+\begin{tabular*}{.96\linewidth}{@{\extracolsep{\fill}}lrrrrr@{}}
+\toprule
+ & Residuals & \multicolumn{3}{c}{Squared residual ACF} & ARCH-LM\\
+\cmidrule(lr){3-5}
+Model & LB rejections & Lag 1 & Lag 3 & Lag 30 & Order 5\\
+\midrule
+ARMA(0,0) & 20/20 & 0.209 & 0.345 & 0.119 & 800.73 \\
+ARMA(2,3) & 14/20 & 0.193 & 0.330 & 0.110 & 722.39 \\
+ARMA(3,2) & 14/20 & 0.193 & 0.330 & 0.110 & 720.92 \\
+ARMA(5,4) & 19/20 & 0.194 & 0.328 & 0.108 & 718.85 \\
+ARMA(5,5) & 12/20 & 0.194 & 0.328 & 0.106 & 736.47 \\
+\bottomrule
+\end{tabular*}\par
+\parbox{.96\linewidth}{\footnotesize LB rejections count the orders at which the residual Ljung--Box test rejects at 5\%. The last column reports the ARCH-LM statistic for a regression of squared residuals on a constant and five of their own lags.}
+\end{center}
+
+Moving from a constant mean to ARMA(5,4) reduces the lag-three autocorrelation of squared residuals only from 0.345 to 0.328. Even at lag 30, the correlation exceeds 0.10 in all five models. The squared-residual Ljung--Box test and \hyperlink{engle}{Engle’s (1982)} ARCH-LM test reject their respective nulls at orders 5, 10, 20 and 30 in every case (\(p<0.0001\)). Volatility clustering persists across quite different return forecasts.
+
+\subsection{Mean equations for joint estimation}
+
+The constant-mean estimate is \(0.0065\%\) per day (standard error \(0.0182\%\), \(p=0.7205\)). This imprecision motivates testing the simpler restriction \(\mu=0\) alongside an estimated constant when modelling volatility.
+
+ARMA(2,3) and ARMA(3,2) provide the two intermediate alternatives. The AIC winner, ARMA(5,4), also enters the comparison, though its smallest AR and MA root moduli of 1.0037 and 1.0047 lie close to the unit circle. ARMA(5,5) adds a parameter without improving any criterion over ARMA(5,4). The next stage re-estimates the retained mean equations with time-varying variance and examines the standardised shocks.
+
+\clearpage
+\section{Conditional Variance Modelling}\label{sec:variance}
+\subsection{How does volatility respond to a shock?}
+
+The ARMA residuals show that large forecast errors tend to cluster. To examine whether the sign of an error also matters, write the return as
+\begin{equation}
+ r_t=m_t+\varepsilon_t,\qquad \varepsilon_t=\sqrt{h_t}\,z_t ,
+\end{equation}
+where \(m_t\) and \(h_t\) are the mean and variance conditional on information available before day \(t\). The innovations \(z_t\) are independent with mean zero and unit variance.
+
+The models of \hyperlink{boll}{Bollerslev (1986)} and \hyperlink{gjr}{Glosten et al. (1993)} share the variance equation
+\begin{equation}
+ h_t=\omega+\bigl(a+d\,\mathbf{1}_{\{\varepsilon_{t-1}<0\}}\bigr)
+ \varepsilon_{t-1}^2+b h_{t-1}.
+\end{equation}
+Standard GARCH(1,1) sets \(d=0\), so equal-sized gains and losses relative to the forecast have the same effect. GJR-GARCH(1,1) estimates \(d\), allowing negative surprises to raise variance more than positive surprises when \(d>0\).
+
+Exponential GARCH (EGARCH) models log variance. With \(P\) shock lags and \(Q\) log-variance lags, the specification follows \hyperlink{nelson}{Nelson (1991)} with the \textsf{rugarch} convention (\hyperlink{gal}{Galanos, 2026}).
+\begin{equation}\label{eq:egarch}
+ \log h_t=\omega+\sum_{i=1}^{P}\bigl[\alpha_i z_{t-i}
+ +\gamma_i (|z_{t-i}|-E|z_t|)\bigr]
+ +\sum_{j=1}^{Q}\beta_j\log h_{t-j}.
+\end{equation}
+Here \(\alpha_i\) controls the response to sign and \(\gamma_i\) the response to magnitude. The centring term uses the fitted innovation distribution. Exponentiation ensures positive variance even when some coefficients are negative.
+
+\subsection{Do heavy tails remain after modelling volatility?}
+
+Estimating a constant mean and the variance order at (1,1) isolates the effect of replacing Gaussian innovations with standardised Student-\(t\) innovations. All three information criteria favour the heavier-tailed distribution within each family, even after penalising the extra degrees-of-freedom parameter \(\nu\).
+
+\begin{center}
+\refstepcounter{table}\label{tab:dist}
+{\small\textbf{Table \thetable.} Innovation distributions under a constant mean\par}
+\small
+\begin{tabular*}{.96\linewidth}{@{\extracolsep{\fill}}lrrrr@{}}
+\toprule
+Variance model & Gaussian AIC & Student-\(t\) AIC & AIC reduction & \(\hat\nu\)\\
+\midrule
+GARCH(1,1) & 2.76724 & 2.72558 & 0.04166 & 6.43\\
+GJR-GARCH(1,1) & 2.72742 & 2.69407 & 0.03335 & 7.32\\
+EGARCH(1,1) & 2.72134 & 2.68797 & 0.03337 & 7.45\\
+\bottomrule
+\end{tabular*}\par
+\parbox{.96\linewidth}{\footnotesize Information criteria in this section are per observation unless stated otherwise. Table~\ref{tab:arma} reports totals. Reductions use unrounded values.}
+\end{center}
+
+Both asymmetric models improve on standard GARCH under either distribution. The next comparison retains these two families and Student-\(t\) innovations, then revisits the mean equation.
+
+\clearpage
+\subsection{Does a dynamic mean improve the joint fit?}
+
+At variance order (1,1), both families are fitted with a zero mean, an estimated constant, ARMA(2,3) and ARMA(3,2). EGARCH also includes the ARMA(5,4) alternative. A fit must converge, have finite information criteria and pass the AR and MA root checks where applicable. The numerical screen also requires a finite Hessian conditioning indicator (\textsf{condH}). Passing this check cannot establish a global optimum.
+
+At orders 5, 10, 20 and 30, the residual screen requires non-rejection at 5\% for Ljung--Box tests on standardised residuals and their squares, and for ARCH-LM tests. Dynamic means also face Ljung--Box tests on standardised residuals at orders 10, 20 and 30 with \(m-p-q\) degrees of freedom.
+
+All nine fits pass the residual and root checks. The three dynamic-mean EGARCH fits have non-finite \textsf{condH}, excluding them even though ARMA(5,4)--EGARCH has the lowest unfiltered AIC. Among the six eligible fits, zero-mean EGARCH(1,1) minimises all three criteria. Estimating a constant instead gives \(0.0151\%\) per day (robust \(p=0.213\)). The zero restriction saves one parameter. This comparison covers the fitted solutions only.
+
+\subsection{How many past shocks matter?}\label{sec:order}
+
+The search is confined to EGARCH. It holds the mean at zero and varies \(P\) and \(Q\) independently from one to three. All nine EGARCH fits pass the residual checks. EGARCH(1,2) and (1,3) fail the numerical screen. The remaining seven have all roots of \(1-\sum_{j=1}^{Q}\beta_j x^j\) outside the unit circle, supporting stable log-variance dynamics.
+
+\begin{center}
+\refstepcounter{table}\label{tab:orders}
+{\small\textbf{Table \thetable.} Eligible EGARCH orders ranked by AIC\par}
+\small
+\begin{tabular*}{.94\linewidth}{@{\extracolsep{\fill}}lrrrr@{}}
+\toprule
+Order & Parameters & AIC & HQIC & SBIC\\
+\midrule
+(2,1) & 7 & \textbf{2.684121} & \textbf{2.687856} & \textbf{2.694684} \\
+(3,1) & 9 & 2.684123 & 2.688925 & 2.697704 \\
+(2,2) & 8 & 2.684521 & 2.688790 & 2.696593 \\
+(3,2) & 10 & 2.684566 & 2.689902 & 2.699656 \\
+(2,3) & 9 & 2.684845 & 2.689646 & 2.698425 \\
+(3,3) & 11 & 2.686201 & 2.692070 & 2.702800 \\
+(1,1) & 5 & 2.687873 & 2.690540 & 2.695418 \\
+\bottomrule
+\end{tabular*}\par
+\parbox{.94\linewidth}{\footnotesize EGARCH(3,3) attained a lower likelihood than the nested (3,2) model. Its ranking may reflect a local optimum.}
+\end{center}
+
+Each extra shock lag adds two coefficients. Both likelihood-ratio tests use two degrees of freedom. A likelihood-ratio test of \(\alpha_2=\gamma_2=0\) gives \(19.77\) (\(p<0.001\)). Adding the third gives \(3.99\) (\(p=0.136\)). The total AIC difference between (2,1) and (3,1) is only 0.007. With AIC effectively tied, HQIC and SBIC both favour the seven-parameter \textbf{EGARCH(2,1)}.
+
+\clearpage
+\subsection{Interpreting the selected model}\label{sec:interpret}
+
+The selected model forecasts a daily return of zero. Its volatility forecast responds to the two most recent standardised shocks and the previous log variance. Table~\ref{tab:volparams} reports estimates from the 4,204 estimation returns.
+
+\begin{center}
+\refstepcounter{table}\label{tab:volparams}
+{\small\textbf{Table \thetable.} Zero-mean EGARCH(2,1) with standardised Student-\(t\) innovations\par}
+\small
+\begin{tabular*}{.96\linewidth}{@{\extracolsep{\fill}}llrrr@{}}
+\toprule
+Term & Parameter & Estimate & Robust SE & Robust \(p\)\\
+\midrule
+Intercept & $\omega$ & $-0.00356$ & 0.00197 & 0.071 \\
+Sign, lag 1 & $\alpha_1$ & $-0.25270$ & 0.02799 & $<0.001$ \\
+Sign, lag 2 & $\alpha_2$ & $0.11710$ & 0.02780 & $<0.001$ \\
+Persistence & $\beta_1$ & $0.98053$ & 0.00045 & $<0.001$ \\
+Magnitude, lag 1 & $\gamma_1$ & $0.06199$ & 0.04240 & 0.144 \\
+Magnitude, lag 2 & $\gamma_2$ & $0.07777$ & 0.04195 & 0.064 \\
+Degrees of freedom & $\nu$ & $7.56520$ & 0.78395 & --- \\
+\bottomrule
+\end{tabular*}\par
+\parbox{.96\linewidth}{\footnotesize Robust \(p\)-values test coefficients against zero. The test for \(\beta_1\) does not assess a unit root. No zero test is shown for \(\nu\), since unit-variance standardisation requires \(\nu>2\).}
+\end{center}
+
+\textbf{Asymmetry.} Consider two trading days with identical prior conditions. On one day the return is one conditional standard deviation below zero, and on the other it is one above. The absolute shocks are equal, so their magnitude terms cancel. The ratio of next-day volatility forecasts is
+\begin{equation}
+ \frac{\sqrt{h_{t+1}(z_t=-1)}}{\sqrt{h_{t+1}(z_t=+1)}}
+ =\exp(-\alpha_1)=1.2875.
+\end{equation}
+The negative shock therefore produces a 28.75\% higher volatility forecast. With the same subsequent standardised innovation in both paths, the ratio one day later is \(\exp[-(\beta_1\alpha_1+\alpha_2)]=1.140\). The second sign coefficient partly offsets the initial response.
+
+Both sign coefficients are significant at 5\%, while neither magnitude coefficient is. The test in Section~\ref{sec:order} evaluates the two second-lag terms jointly, so its rejection is consistent with the weaker evidence for the magnitude term alone.
+
+\textbf{Persistence.} Once both direct shock effects have passed, a difference in log variance decays by a factor of 0.98053 each trading day. Its half-life is \(\log(0.5)/\log(\beta_1)=35.3\) trading days.
+
+\textbf{Long-run risk.} For a large negative shock, the first-lag contribution to log variance grows with \(|z_t|\) at rate \(\gamma_1-\alpha_1=0.3147\). Variance therefore grows exponentially in the size of that shock, while the Student-\(t\) tail decays polynomially. The fitted specification has no finite unconditional return variance, despite finite one-step forecasts at observed states (\hyperlink{suc}{Sucarrat, 2013}). The half-life describes log variance alone.
+
+\textbf{Residual checks.} The smallest \(p\)-values across the four test orders are 0.568 for standardised residuals, 0.426 for squared standardised residuals and 0.434 for ARCH-LM. None of the 12 tests detects remaining dependence at 5\%. The next question is whether this fit translates into more accurate one-day forecasts.
+
+\clearpage
+\section{Forecast Evaluation}\label{sec:forecasts}
+\subsection{One-day-ahead forecasts}
+
+Each model produces 1,051 forecasts from 25 August 2022 to 22 October 2026. The forecast for day \(t\) uses returns through \(t-1\). Once \(r_t\) is observed, the model updates its shocks and conditional variance for the next trading day. Coefficients remain fixed at their estimates through 24 August 2022.
+
+Two checks verify the timing. The first filtered forecast matches the direct one-step prediction for each model. At three dates, changing that day's return and truncating the series there leaves all predictions through that date unchanged. The forecasts use only prior returns. Earlier comparisons of EGARCH orders used these same evaluation dates, so the rankings are exploratory.
+
+\subsection{Do past returns improve the next day's forecast?}
+
+The return comparison holds the variance family fixed at GJR-GARCH(1,1), for which both intermediate ARMA specifications passed the joint estimation checks. The benchmarks forecast zero or the historical mean of the estimation returns. The constant-mean GJR model instead estimates its mean jointly with volatility.
+
+\begin{center}
+\refstepcounter{table}\label{tab:meanforecast}
+{\small\textbf{Table \thetable.} One-day return forecast errors\par}
+\small
+\begin{tabular*}{.96\linewidth}{@{\extracolsep{\fill}}lrrr@{}}
+\toprule
+Return forecast & MAE & RMSE & RMSE gain vs zero\\
+\midrule
+Constant-mean GJR & 0.513983 & \textbf{0.723165} & \(+0.092\%\)\\
+Historical mean & 0.514903 & 0.723551 & \(+0.039\%\)\\
+Zero & 0.515422 & 0.723831 & ---\\
+ARMA(2,3) with GJR & \textbf{0.513742} & 0.724468 & \(-0.088\%\)\\
+ARMA(3,2) with GJR & 0.513744 & 0.724469 & \(-0.088\%\)\\
+\bottomrule
+\end{tabular*}\par
+\parbox{.96\linewidth}{\footnotesize Mean absolute error (MAE) and root mean squared error (RMSE) are in percentage points. Positive gains indicate lower RMSE than forecasting zero. Bold denotes the lowest error in each column.}
+\end{center}
+
+The constant-mean GJR forecast reduces RMSE by just 0.00067 percentage points relative to zero. ARMA(2,3) has the lowest MAE, but both dynamic means slightly increase RMSE. The two ARMA forecasts differ by less than 0.0004 percentage points on every evaluation date. Their different lag structures have little practical effect on the predictions.
+
+\subsection{Measuring variance forecast accuracy}
+
+All six variance forecasts impose a zero mean. Under this restriction \(E_{t-1}(r_t^2)=h_t\), so squared returns provide a noisy proxy for conditional variance (\hyperlink{patton}{Patton, 2011}). MAE and mean squared error (MSE) summarise the absolute and squared deviations of \(r_t^2\) from the forecast \(\hat h_t\). RMSE preserves the MSE ranking in variance units. The alternative loss
+\[
+ L_t^{\mathrm{QLIKE}}=\log \hat h_t + r_t^2/\hat h_t
+\]
+penalises a low variance forecast especially heavily when the realised move is large.
+
+\clearpage
+\subsection{Where does the improvement in variance forecasts come from?}
+
+The constant benchmark forecasts the estimation sample's mean squared return of 1.393 squared percentage points every day. The evaluation average was only 0.524. This shift gives models that can adjust to quieter conditions an advantage over a fixed benchmark.
+
+\begin{center}
+\includegraphics[width=.95\linewidth]{05_volatility_forecasts.pdf}
+\parbox{.96\linewidth}{\small\refstepcounter{figure}\label{fig:forecastpaths}\textbf{Figure \thefigure.} Forecast standard deviations and absolute daily returns. The chart uses percentage points for comparison with observed moves. Table~\ref{tab:varforecast} scores variance forecasts against squared returns.}
+\end{center}
+
+The response in Figure~\ref{fig:forecastpaths} is clearest in April 2025. Ahead of the 5.08\% log loss on 4 April, EGARCH(2,1) forecast a daily standard deviation of 0.97\%. It raised that forecast to 2.01\% for 7 April, the next trading day, and to 2.40\% for 8 April after a further 4.48\% fall.
+
+\begin{center}
+\refstepcounter{table}\label{tab:varforecast}
+{\small\textbf{Table \thetable.} One-day variance forecast losses over 1,051 common dates\par}
+\small
+\begin{tabular*}{.96\linewidth}{@{\extracolsep{\fill}}lrrrr@{}}
+\toprule
+Model & MAE & MSE & RMSE & QLIKE\\
+\midrule
+EGARCH(3,1) & \textbf{0.609568} & \textbf{1.75883} & \textbf{1.32621} & 0.221977 \\
+EGARCH(2,1) & 0.612950 & 1.76889 & 1.33000 & 0.222268 \\
+EGARCH(1,1) & 0.612348 & 1.77696 & 1.33302 & 0.217123 \\
+GJR-GARCH(1,1) & 0.640545 & 1.82958 & 1.35262 & \textbf{0.216447} \\
+GARCH(1,1) & 0.638996 & 1.85250 & 1.36107 & 0.253351 \\
+Constant variance & 1.219837 & 2.76809 & 1.66376 & 0.707765 \\
+\bottomrule
+\end{tabular*}\par
+\parbox{.96\linewidth}{\footnotesize All time-varying models use standardised Student-\(t\) innovations. Bold denotes the lowest average loss in each column.}
+\end{center}
+
+EGARCH(2,1) reduces MSE by 36.10\% relative to constant variance. Against EGARCH(1,1), the reduction falls to 0.45\%, and both MAE and QLIKE increase slightly. A third shock lag lowers MSE by a further 0.57\% relative to EGARCH(2,1).
+
+EGARCH(3,1) records the lowest MAE and MSE, while GJR-GARCH(1,1) leads on QLIKE. Every time-varying model improves on constant variance across all four measures. The next section examines how much these rankings depend on individual trading days and whether the differences exceed sampling uncertainty.
+
+\clearpage
+\section{Robustness and Limitations}\label{sec:robustness}
+\subsection{How much does a single day matter?}
+
+EGARCH(2,1) records a smaller squared forecast error than constant variance on 881 of 1,051 days. Against EGARCH(1,1), it wins on only 466 days yet still achieves a lower average squared error. The size of a few forecast errors can therefore matter more for the ranking than the frequency of smaller wins.
+
+\begin{center}
+\includegraphics[width=.97\linewidth]{05_cumulative_loss_difference.pdf}
+\parbox{.96\linewidth}{\small\refstepcounter{figure}\label{fig:cumulative}
+\textbf{Figure \thefigure.} Cumulative squared error of each benchmark less that of EGARCH(2,1). An upward move favours EGARCH(2,1) on that day. A positive level indicates a cumulative advantage. The panels use different vertical scales.}
+\end{center}
+
+The upper panel shows gains accumulating over much of the evaluation period. In the lower panel, EGARCH(2,1) trails EGARCH(1,1) for most of 2023 and 2024. A sharp reversal in April 2025 accounts for much of its eventual lead.
+
+On 11 April 2025, the log return was \(+0.64\%\), giving a squared return of 0.411. Both models forecast substantially higher variance. EGARCH(2,1) forecast 4.228 squared percentage points and EGARCH(1,1) forecast 5.784. Squaring the two forecast errors gives EGARCH(2,1) an advantage of 14.31 that day, greater than its cumulative advantage of 8.47 over the entire period.
+
+To isolate each day's contribution, the analysis omits one day's losses at a time while retaining the return history and every subsequent forecast. The MSE advantage over constant variance remains positive in all 1,051 cases, ranging from 0.913 to 1.022. Against EGARCH(1,1), omitting 11 April alone turns an average advantage of 0.0081 into a disadvantage of 0.0056. No other single omission reverses that ranking. The main results retain all observations.
+
+\clearpage
+\subsection{Uncertainty in the forecast comparisons}
+
+Following \hyperlink{dm}{Diebold and Mariano (1995)}, for each tested pair of models \(A\) and \(B\), define the daily loss difference as
+\[
+ d_t=L(r_t^2,\hat h_{A,t})-L(r_t^2,\hat h_{B,t}).
+\]
+Negative values favour \(A\). Two-sided tests use a normal approximation and \hyperlink{nw}{Newey--West (1987)} standard errors with Bartlett weights through lag five to allow for heteroskedasticity and serial dependence.
+
+Table~\ref{tab:hac} covers six of the 15 possible pairs. Three losses per pair give 18 tests and a Bonferroni threshold of \(0.05/18\approx0.0028\). RMSE duplicates the MSE ranking.
+
+\begin{center}
+\refstepcounter{table}\label{tab:hac}
+{\small\textbf{Table \thetable.} Two-sided tests of equal average forecast loss\par}
+\small
+\begin{tabular*}{.96\linewidth}{@{\extracolsep{\fill}}llrrr@{}}
+\toprule
+ & & \multicolumn{3}{c}{Unadjusted \(p\)-values}\\
+\cmidrule(l){3-5}
+Model \(A\) & Model \(B\) & MAE & MSE & QLIKE\\
+\midrule
+EGARCH(2,1) & EGARCH(1,1) & 0.864 & 0.677 & 0.535 \\
+EGARCH(2,1) & EGARCH(3,1) & 0.060 & 0.180 & 0.901 \\
+EGARCH(2,1) & GJR-GARCH(1,1) & 0.065 & 0.585 & 0.616 \\
+EGARCH(2,1) & GARCH(1,1) & 0.034 & 0.141 & 0.116 \\
+EGARCH(2,1) & Constant variance & $\mathbf{<0.001}$ & $\mathbf{<0.001}$ & $\mathbf{<0.001}$ \\
+EGARCH(1,1) & GJR-GARCH(1,1) & 0.027 & 0.606 & 0.956 \\
+\bottomrule
+\end{tabular*}\par
+\parbox{.96\linewidth}{\footnotesize Bold entries remain significant at the 5\% family-wise level after adjustment. All three favour EGARCH(2,1). Table~\ref{tab:varforecast} reports the corresponding average losses.}
+\end{center}
+
+All three adjusted rejections favour EGARCH(2,1) over constant variance. No tested difference between time-varying models survives adjustment. Against symmetric GARCH, the MAE \(p\)-value rises from 0.034 to 0.612 after adjustment. Against EGARCH(1,1), the MSE difference is \(-0.0081\) with a standard error of 0.0193 (unadjusted \(p=0.677\)).
+
+\subsection{Limits of the evidence}
+
+\textbf{Model selection.} The evaluation period informed earlier order comparisons. Bonferroni adjustment covers only the 18 tests shown. Nested models and extreme losses also limit the normal approximation. The tests are exploratory.
+
+\textbf{Risk measurement.} MAE rewards proximity to the conditional median of squared returns, whereas variance under a zero mean is their conditional mean. MSE and QLIKE target that mean under suitable moment conditions (\hyperlink{patton}{Patton, 2011}). The fitted model lacks a finite unconditional variance (Section~\ref{sec:interpret}), so the observed losses and approximate tests warrant caution.
+
+\textbf{Market conditions.} The estimation period was more volatile. Adapting to quieter markets may explain part of the gain over constant variance. The fixed-coefficient design leaves the effect of re-estimation open.
+
+\clearpage
+\section{Conclusion}\label{sec:conclusion}
+
+For the FTSE 100 over this period, past returns were more useful for estimating the scale of the next day's move than for forecasting the return itself. The two dynamic ARMA forecasts slightly improved mean absolute error relative to zero, yet both increased root mean squared error. A zero return forecast was therefore a competitive starting point for estimating daily risk.
+
+The clearest gain came from allowing variance to change. EGARCH(2,1) beat constant variance on 881 of 1,051 days, and its mean squared error advantage survived every single-day omission. The benchmark was calibrated on a more volatile period, so the comparison captures the value of adjusting to calmer markets as well as responding to sudden losses.
+
+The evidence for a particular volatility specification was weaker. A second shock lag improved the estimation fit, but its forecast advantage under squared loss depended on one day. EGARCH(3,1) achieved the lowest mean absolute and squared errors, while GJR-GARCH(1,1) achieved the lowest QLIKE. The choice of loss function therefore matters even among models that all improve on a fixed variance forecast.
+
+For an index fund, the practical use of the selected model is to update the next day's risk estimate as returns arrive. The April 2025 episode illustrates both the value and the limit of that forecast. The forecast standard deviation was 0.97\% before the 5.08\% fall on 4 April and rose to 2.01\% for the next trading day. The higher forecast reflected the loss already observed and gave no indication of the direction of the next move.
+
+A useful next test would fix the candidate models and the primary loss measure before observing a new evaluation period. Comparing fixed and periodically re-estimated coefficients on those same dates would help establish whether the gains persist as market conditions change.
+
+\vfill
+{\color{accent}\hrule height .4pt}
+\smallskip
+{\small\textbf{Reproducibility.} The accompanying R and Quarto notebooks document the full analysis. Notebook 00 retrieves the price series, 01--02 construct returns and check stationarity, 03--04 estimate the models, and 05 generates the daily forecasts and loss comparisons. The exported tables contain the dates, realised returns and individual forecasts needed to check the loss comparisons without refitting the models.\par}
+\clearpage
+\section*{References}
+\pdfbookmark[1]{References}{refs}
+\begingroup
+\small\linespread{1.02}\selectfont
+\setlength{\parskip}{.49em}
+\newcommand{\entry}[5]{\par\hangindent=1.25em\hangafter=1\hypertarget{#1}{#2} \href{https://doi.org/#3}{#4} #5\par}
+\entry{boll}{Bollerslev, T. (1986).}{10.1016/0304-4076(86)90063-1}{Generalized autoregressive conditional heteroskedasticity.}{\emph{Journal of Econometrics}, 31(3), 307--327.}
+\entry{brooks}{Brooks, C. (2014).}{10.1017/CBO9781139540872}{\emph{Introductory econometrics for finance}}{(3rd ed.). Cambridge University Press.}
+\entry{dalla}{Dalla, V., Giraitis, L., \& Phillips, P. C. B. (2022).}{10.1017/S0266466620000341}{Robust tests for white noise and cross-correlation.}{\emph{Econometric Theory}, 38(5), 913--941.}
+\entry{df}{Dickey, D. A., \& Fuller, W. A. (1979).}{10.1080/01621459.1979.10482531}{Distribution of the estimators for autoregressive time series with a unit root.}{\emph{Journal of the American Statistical Association}, 74(366), 427--431.}
+\entry{dm}{Diebold, F. X., \& Mariano, R. S. (1995).}{10.1080/07350015.1995.10524599}{Comparing predictive accuracy.}{\emph{Journal of Business \& Economic Statistics}, 13(3), 253--263.}
+\entry{engle}{Engle, R. F. (1982).}{10.2307/1912773}{Autoregressive conditional heteroscedasticity with estimates of the variance of United Kingdom inflation.}{\emph{Econometrica}, 50(4), 987--1007.}
+\entry{gal}{Galanos, A. (2026).}{10.32614/CRAN.package.rugarch}{\emph{rugarch: Univariate GARCH models}}{(Version 1.5-6) [R package]. CRAN.}
+\entry{gjr}{Glosten, L. R., Jagannathan, R., \& Runkle, D. E. (1993).}{10.1111/j.1540-6261.1993.tb05128.x}{On the relation between the expected value and the volatility of the nominal excess return on stocks.}{\emph{The Journal of Finance}, 48(5), 1779--1801.}
+\entry{jb}{Jarque, C. M., \& Bera, A. K. (1987).}{10.2307/1403192}{A test for normality of observations and regression residuals.}{\emph{International Statistical Review}, 55(2), 163--172.}
+\entry{kpss}{Kwiatkowski, D., Phillips, P. C. B., Schmidt, P., \& Shin, Y. (1992).}{10.1016/0304-4076(92)90104-Y}{Testing the null hypothesis of stationarity against the alternative of a unit root: How sure are we that economic time series have a unit root?}{\emph{Journal of Econometrics}, 54(1--3), 159--178.}
+\entry{lb}{Ljung, G. M., \& Box, G. E. P. (1978).}{10.1093/biomet/65.2.297}{On a measure of lack of fit in time series models.}{\emph{Biometrika}, 65(2), 297--303.}
+\entry{nelson}{Nelson, D. B. (1991).}{10.2307/2938260}{Conditional heteroskedasticity in asset returns: A new approach.}{\emph{Econometrica}, 59(2), 347--370.}
+\entry{nw}{Newey, W. K., \& West, K. D. (1987).}{10.2307/1913610}{A simple, positive semi-definite, heteroskedasticity and autocorrelation consistent covariance matrix.}{\emph{Econometrica}, 55(3), 703--708.}
+\entry{patton}{Patton, A. J. (2011).}{10.1016/j.jeconom.2010.03.034}{Volatility forecast comparison using imperfect volatility proxies.}{\emph{Journal of Econometrics}, 160(1), 246--256.}
+\entry{said}{Said, S. E., \& Dickey, D. A. (1984).}{10.1093/biomet/71.3.599}{Testing for unit roots in autoregressive-moving average models of unknown order.}{\emph{Biometrika}, 71(3), 599--607.}
+\entry{suc}{Sucarrat, G. (2013).}{10.32614/RJ-2013-034}{betategarch: Simulation, estimation and forecasting of Beta-Skew-\(t\)-EGARCH models.}{\emph{The R Journal}, 5(2), 137--147.}
+\par\hangindent=1.25em Yahoo Finance. \href{https://finance.yahoo.com/quote/\%5EFTSE/history/}{\emph{FTSE 100 historical data} (\textsf{\textasciicircum{}FTSE})}. Daily closing levels, 3 January 2006--22 October 2026. Retrieved in R using \textsf{quantmod}.
+\endgroup
+\end{document}
+

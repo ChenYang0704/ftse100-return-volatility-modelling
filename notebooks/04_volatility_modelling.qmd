@@ -1,0 +1,1774 @@
+---
+title: "04 - Conditional Variance Modelling"
+subtitle: "FTSE 100 Return and Volatility Modelling"
+author: "Koh Chen Yang"
+format:
+  html:
+    theme: cosmo
+    html-math-method: mathml
+    toc: true
+    toc-title: "Contents"
+    toc-location: left
+    toc-depth: 2
+    number-sections: true
+    code-fold: true
+    code-summary: "Show R code"
+    code-tools: true
+    embed-resources: true
+  pdf:
+    documentclass: article
+    toc: true
+    toc-depth: 2
+    number-sections: true
+    geometry: margin=1in
+    fontsize: 11pt
+    colorlinks: true
+execute:
+  echo: true
+  warning: true
+  message: false
+fig-width: 10
+fig-height: 5
+fig-align: center
+editor: source
+---
+
+# What drives daily FTSE 100 volatility?
+
+Notebook 03 found that large return shocks clustered even after fitting ARMA models. We now ask whether negative shocks have a stronger effect than positive shocks of the same size, and how long that effect lasts.
+
+We make two decisions using the estimation period. First, we compare variance families, innovation distributions and mean equations at variance order (1,1). Then we vary the number of shock and log-variance lags within the preferred EGARCH specification. The final section compares forecasts over a previously inspected evaluation period.
+
+## Data and estimation window
+
+```{r}
+#| label: setup
+#| message: false
+#| warning: false
+
+library(here)
+library(dplyr)
+library(ggplot2)
+library(knitr)
+library(rugarch)
+
+set.seed(6811)
+
+here::i_am("notebooks/04_volatility_modelling.qmd")
+
+processed_dir <- here("data", "processed")
+figures_dir <- here("outputs", "figures")
+tables_dir <- here("outputs", "tables")
+models_dir <- here("outputs", "models")
+
+for (path in c(processed_dir, figures_dir, tables_dir, models_dir)) {
+  dir.create(path, recursive = TRUE, showWarnings = FALSE)
+}
+```
+
+```{r}
+#| label: import-processed-data
+
+processed_path <- file.path(processed_dir, "ftse_processed.rds")
+split_path <- file.path(processed_dir, "ftse_sample_split.rds")
+stopifnot(file.exists(processed_path), file.exists(split_path))
+
+ftse <- readRDS(processed_path)
+sample_split <- readRDS(split_path)
+ftse_returns <- ftse %>% filter(!is.na(log_return))
+
+ftse_train <- sample_split$estimation
+ftse_test <- sample_split$evaluation
+r_train <- ftse_train$log_return
+r_test <- ftse_test$log_return
+
+stopifnot(
+  identical(c(ftse_train$date, ftse_test$date), ftse_returns$date),
+  identical(sample_split$cutoff_date, max(ftse_train$date)),
+  max(ftse_train$date) < min(ftse_test$date),
+  all(is.finite(r_train)),
+  all(is.finite(r_test)),
+  isTRUE(all.equal(as.numeric(r_train),
+                   head(ftse_returns$log_return, length(r_train)))),
+  isTRUE(all.equal(as.numeric(r_test),
+                   tail(ftse_returns$log_return, length(r_test))))
+)
+```
+
+We estimate parameters on **`r format(length(r_train), big.mark = ",")` returns** from `r format(min(ftse_train$date), "%d %B %Y")` to `r format(max(ftse_train$date), "%d %B %Y")`. The next **`r format(length(r_test), big.mark = ",")` returns** cover `r format(min(ftse_test$date), "%d %B %Y")` to `r format(max(ftse_test$date), "%d %B %Y")`. All returns are percentage log returns.
+
+# Modelling the size of a shock
+
+Write $R_t=\mu_t+\varepsilon_t$, where $\varepsilon_t=\sqrt{h_t}z_t$. The conditional mean $\mu_t$ describes the expected return and $h_t$ is the conditional variance. The standardised innovation $z_t$ has mean zero and unit variance.
+
+## Three variance equations
+
+**GARCH(1,1)** combines the latest squared shock with yesterday's variance estimate.
+
+$$
+h_t=\omega+\alpha\varepsilon_{t-1}^2+\beta h_{t-1}.
+$$
+
+The sign of the shock drops out. Under the usual positivity restrictions, $\alpha+\beta<1$ gives a finite unconditional innovation variance of $\omega/(1-\alpha-\beta)$.
+
+**GJR-GARCH(1,1)** allows a different response to negative shocks.
+
+$$
+h_t=\omega+\left(\alpha+\gamma\,\mathbf{1}_{\{\varepsilon_{t-1}<0\}}\right)
+\varepsilon_{t-1}^2+\beta h_{t-1}.
+$$
+
+The slope on squared shocks is $\alpha$ for positive shocks and $\alpha+\gamma$ for negative shocks. With symmetric innovations, variance persistence is $\alpha+\beta+\gamma/2$.
+
+**EGARCH(1,1)** models log variance, which keeps the conditional variance positive.
+
+$$
+\log h_t=\omega+\alpha z_{t-1}
++\gamma\left(|z_{t-1}|-E|z|\right)+\beta\log h_{t-1}.
+$$
+
+In `rugarch`, $\alpha$ controls the sign effect and $\gamma$ multiplies the centred magnitude. A negative $\alpha$ gives a larger response to a negative shock than to an equally large positive one. The expectation uses the assumed innovation distribution.
+
+## How we assess each fit
+
+For each fitted model, we calculate $\hat z_t=\hat\varepsilon_t/\sqrt{\hat h_t}$ and run three tests at lags **5, 10, 20 and 30**.
+
+- The Ljung–Box test on $\hat z_t$ checks for remaining linear dependence.
+- The same test on $\hat z_t^2$ checks whether large shocks still cluster.
+- The ARCH-LM test regresses $\hat z_t^2$ on a constant and its first $m$ lags. Under the null that all lag coefficients are zero, the statistic $T_m R^2$ has an approximate $\chi_m^2$ reference distribution, where $T_m$ is the number of usable regression observations.
+
+We require all 12 p-values to exceed 0.05. The tests overlap and their reference distributions are approximate for fitted residuals. A larger p-value does not earn a model a higher ranking.
+
+```{r}
+#| label: diagnostic-helpers
+#| code-summary: "Show diagnostic functions"
+
+lags_to_test <- c(5, 10, 20, 30)
+
+robust_parameters <- function(fit, model, distribution) {
+  mat <- fit@fit$robust.matcoef
+  stopifnot(!is.null(mat), ncol(mat) >= 4,
+            all(is.finite(mat[, 1:4])))
+  data.frame(
+    Model = model,
+    Distribution = distribution,
+    Parameter = rownames(mat),
+    Estimate = as.numeric(mat[, 1]),
+    Robust_SE = as.numeric(mat[, 2]),
+    Robust_P = as.numeric(mat[, 4]),
+    row.names = NULL
+  )
+}
+
+model_ic <- function(fit, model, distribution) {
+  ic <- as.numeric(rugarch::infocriteria(fit))
+  pars <- coef(fit)
+  data.frame(
+    Model = model,
+    Distribution = distribution,
+    AIC = ic[1], SBIC = ic[2], HQIC = ic[4],
+    Shape = if ("shape" %in% names(pars)) unname(pars["shape"]) else NA_real_
+  )
+}
+
+arch_lm_test <- function(z, m) {
+  y <- as.numeric(z)^2
+  n <- length(y)
+  stopifnot(m >= 1, n > m, all(is.finite(y)))
+  aux <- data.frame(y = y[(m + 1):n])
+  for (j in seq_len(m)) {
+    aux[[paste0("lag", j)]] <- y[(m + 1 - j):(n - j)]
+  }
+  lm_fit <- lm(y ~ ., data = aux)
+  lm_stat <- nrow(aux) * summary(lm_fit)$r.squared
+  data.frame(
+    Lag = m, Observations = nrow(aux),
+    LM_Statistic = lm_stat, DF = m,
+    P_Value = pchisq(lm_stat, df = m, lower.tail = FALSE)
+  )
+}
+
+model_diagnostics <- function(fit, model, distribution) {
+  z <- as.numeric(residuals(fit, standardize = TRUE))
+  stopifnot(length(z) == length(r_train), all(is.finite(z)))
+  lb <- bind_rows(lapply(c("Standardised", "Squared standardised"), function(series) {
+    x <- if (series == "Standardised") z else z^2
+    bind_rows(lapply(lags_to_test, function(m) {
+      test <- Box.test(x, lag = m, type = "Ljung-Box", fitdf = 0)
+      data.frame(Model = model, Distribution = distribution,
+                 Series = series, Lag = m,
+                 Q_Statistic = as.numeric(test$statistic),
+                 DF = as.numeric(test$parameter), P_Value = test$p.value)
+    }))
+  }))
+  arch <- bind_rows(lapply(lags_to_test, function(m) {
+    cbind(data.frame(Model = model, Distribution = distribution),
+          arch_lm_test(z, m))
+  }))
+  list(lb = lb, arch = arch)
+}
+
+format_p <- function(p) format.pval(p, digits = 4, eps = 0.0001)
+```
+
+# Comparing variance families
+
+## Gaussian benchmark
+
+We start with an estimated constant mean and Gaussian GARCH(1,1). Conventional and robust standard errors show how inference depends on the covariance estimate.
+
+```{r}
+#| label: fit-baseline-garch
+
+baseline_spec <- rugarch::ugarchspec(
+  variance.model = list(model = "sGARCH", garchOrder = c(1, 1)),
+  mean.model = list(armaOrder = c(0, 0), include.mean = TRUE),
+  distribution.model = "norm"
+)
+baseline_fit <- rugarch::ugarchfit(
+  spec = baseline_spec, data = r_train, solver = "hybrid"
+)
+stopifnot(rugarch::convergence(baseline_fit) == 0,
+          all(is.finite(coef(baseline_fit))),
+          length(rugarch::sigma(baseline_fit)) == length(r_train))
+```
+
+```{r}
+#| label: tbl-baseline-robust
+#| tbl-cap: "Gaussian GARCH(1,1): conventional and robust parameter inference"
+
+# Compare model-based and QML-robust standard errors.
+baseline_standard_mat <- baseline_fit@fit$matcoef
+baseline_robust_mat <- baseline_fit@fit$robust.matcoef
+stopifnot(
+  identical(rownames(baseline_standard_mat), rownames(baseline_robust_mat)),
+  all(is.finite(baseline_standard_mat[, 1:4])),
+  all(is.finite(baseline_robust_mat[, 1:4]))
+)
+
+baseline_inference <- data.frame(
+  Parameter = rownames(baseline_standard_mat),
+  Estimate = as.numeric(baseline_standard_mat[, 1]),
+  Standard_SE = as.numeric(baseline_standard_mat[, 2]),
+  Standard_P = as.numeric(baseline_standard_mat[, 4]),
+  Robust_SE = as.numeric(baseline_robust_mat[, 2]),
+  Robust_P = as.numeric(baseline_robust_mat[, 4])
+)
+
+baseline_parameters <- robust_parameters(baseline_fit, "GARCH(1,1)", "Gaussian")
+write.csv(baseline_inference,
+          file.path(tables_dir, "04_baseline_inference.csv"), row.names = FALSE)
+write.csv(baseline_parameters,
+          file.path(tables_dir, "04_baseline_parameters.csv"), row.names = FALSE)
+
+kable(
+  baseline_inference %>%
+    mutate(Standard_P = format_p(Standard_P), Robust_P = format_p(Robust_P)),
+  digits = 6, row.names = FALSE,
+  col.names = c("Parameter", "Estimate", "Standard SE", "Standard p-value",
+                "Robust SE", "Robust p-value")
+)
+```
+
+```{r}
+#| label: tbl-baseline-persistence-summary
+#| tbl-cap: "Gaussian GARCH(1,1): persistence and implied long-run volatility"
+
+baseline_coef <- coef(baseline_fit)
+baseline_alpha <- unname(baseline_coef["alpha1"])
+baseline_beta <- unname(baseline_coef["beta1"])
+baseline_omega <- unname(baseline_coef["omega"])
+baseline_persistence <- baseline_alpha + baseline_beta
+
+stopifnot(baseline_persistence < 1, baseline_omega > 0)
+
+baseline_summary <- data.frame(
+  Persistence = baseline_persistence,
+  Unconditional_Variance = baseline_omega / (1 - baseline_persistence),
+  Unconditional_SD = sqrt(baseline_omega / (1 - baseline_persistence)),
+  Half_Life_Days = as.numeric(rugarch::halflife(baseline_fit))
+)
+
+write.csv(baseline_summary,
+          file.path(tables_dir, "04_baseline_persistence_summary.csv"),
+          row.names = FALSE)
+
+kable(baseline_summary, digits = 4, row.names = FALSE,
+      col.names = c("Persistence", "Variance (%²)",
+                    "Daily SD (%)", "Half-life (trading days)"))
+```
+
+The estimated persistence is **`r round(baseline_persistence, 4)`**. A deviation in the expected variance path halves in approximately **`r round(log(0.5)/log(baseline_persistence), 1)` trading days** under this model.
+
+## Asymmetry and heavy tails
+
+We keep the mean equation fixed and fit the two asymmetric models. We then repeat all three fits using standardised Student-t innovations. This separates two possible explanations for extreme returns, changing volatility and heavy tails in the innovations.
+
+```{r}
+#| label: fit-asymmetric-gaussian
+
+fit_log <- new.env(parent = emptyenv())
+fit_log$warnings <- character()
+
+fit_volatility <- function(variance_type, distribution, arma_order = c(0, 0),
+                           include_mean = TRUE) {
+  spec <- rugarch::ugarchspec(
+    variance.model = list(model = variance_type, garchOrder = c(1, 1)),
+    mean.model = list(armaOrder = arma_order, include.mean = include_mean),
+    distribution.model = distribution
+  )
+  fit_warnings <- character()
+  fit <- withCallingHandlers(
+    rugarch::ugarchfit(spec = spec, data = r_train, solver = "hybrid"),
+    warning = function(w) {
+      fit_warnings <<- c(fit_warnings, conditionMessage(w))
+      invokeRestart("muffleWarning")
+    }
+  )
+  if (length(fit_warnings)) {
+    fit_log$warnings <- c(fit_log$warnings,
+      sprintf("%s (%s), ARMA(%s): %s", variance_type, distribution,
+              paste(arma_order, collapse = ","), unique(fit_warnings)))
+  }
+  fit
+}
+
+variance_types <- c("GARCH(1,1)" = "sGARCH",
+                    "GJR-GARCH(1,1)" = "gjrGARCH",
+                    "EGARCH(1,1)" = "eGARCH")
+
+gjr_fit <- fit_volatility("gjrGARCH", "norm")
+egarch_fit <- fit_volatility("eGARCH", "norm")
+stopifnot(rugarch::convergence(gjr_fit) == 0,
+          rugarch::convergence(egarch_fit) == 0)
+
+volatility_fits <- list("GARCH(1,1)" = baseline_fit,
+                        "GJR-GARCH(1,1)" = gjr_fit,
+                        "EGARCH(1,1)" = egarch_fit)
+```
+
+```{r}
+#| label: fit-student-t-candidates
+
+student_fits <- lapply(variance_types, function(type) {
+  fit_volatility(type, "std")
+})
+stopifnot(all(vapply(student_fits,
+                    function(fit) rugarch::convergence(fit) == 0,
+                    logical(1))))
+```
+
+```{r}
+#| label: tbl-candidate-diagnostics
+#| tbl-cap: "Residual diagnostic summary: minimum p-values over four lag orders"
+
+candidate_specs <- c(
+  lapply(names(volatility_fits), function(name) {
+    list(Model = name, Distribution = "Gaussian", Fit = volatility_fits[[name]])
+  }),
+  lapply(names(student_fits), function(name) {
+    list(Model = name, Distribution = "Student-t", Fit = student_fits[[name]])
+  })
+)
+
+candidate_results <- lapply(candidate_specs, function(item) {
+  model_diagnostics(item$Fit, item$Model, item$Distribution)
+})
+candidate_lb_results <- bind_rows(lapply(candidate_results, `[[`, "lb"))
+candidate_arch_results <- bind_rows(lapply(candidate_results, `[[`, "arch"))
+
+diagnostic_summary <- bind_rows(lapply(candidate_specs, function(item) {
+  lb <- candidate_lb_results %>%
+    filter(Model == item$Model, Distribution == item$Distribution)
+  arch <- candidate_arch_results %>%
+    filter(Model == item$Model, Distribution == item$Distribution)
+  raw_p <- lb$P_Value[lb$Series == "Standardised"]
+  squared_p <- lb$P_Value[lb$Series == "Squared standardised"]
+  arch_p <- arch$P_Value
+  data.frame(
+    Model = item$Model, Distribution = item$Distribution,
+    Min_LB_z = min(raw_p), Min_LB_z2 = min(squared_p),
+    Min_ARCH_LM = min(arch_p),
+    Rejections = sum(c(raw_p, squared_p, arch_p) < 0.05),
+    Pass_White_Noise = all(is.finite(raw_p)) && all(raw_p > 0.05),
+    Pass_No_ARCH = all(is.finite(c(squared_p, arch_p))) &&
+      all(c(squared_p, arch_p) > 0.05)
+  )
+})) %>% mutate(Eligible = Pass_White_Noise & Pass_No_ARCH)
+
+write.csv(candidate_lb_results,
+          file.path(tables_dir, "04_candidate_ljung_box_detailed.csv"),
+          row.names = FALSE)
+write.csv(candidate_arch_results,
+          file.path(tables_dir, "04_candidate_arch_lm_detailed.csv"),
+          row.names = FALSE)
+write.csv(diagnostic_summary,
+          file.path(tables_dir, "04_candidate_diagnostic_summary.csv"),
+          row.names = FALSE)
+
+# Export diagnostics by innovation distribution.
+write.csv(candidate_lb_results %>%
+            filter(Distribution == "Gaussian", Model != "GARCH(1,1)"),
+          file.path(tables_dir, "04_asymmetric_ljung_box.csv"), row.names = FALSE)
+write.csv(candidate_arch_results %>%
+            filter(Distribution == "Gaussian", Model != "GARCH(1,1)"),
+          file.path(tables_dir, "04_asymmetric_arch_lm.csv"), row.names = FALSE)
+write.csv(candidate_lb_results %>% filter(Distribution == "Student-t"),
+          file.path(tables_dir, "04_student_ljung_box.csv"), row.names = FALSE)
+write.csv(candidate_arch_results %>% filter(Distribution == "Student-t"),
+          file.path(tables_dir, "04_student_arch_lm.csv"), row.names = FALSE)
+
+kable(diagnostic_summary %>%
+        transmute(Model, Distribution,
+                  `Min p: LB(z)` = format_p(Min_LB_z),
+                  `Min p: LB(z²)` = format_p(Min_LB_z2),
+                  `Min p: ARCH-LM` = format_p(Min_ARCH_LM),
+                  `Rejections / 12` = Rejections,
+                  `Residual checks` = ifelse(Eligible, "Pass", "Fail")),
+      row.names = FALSE)
+```
+
+**`r sum(diagnostic_summary$Eligible)` of 6** constant-mean fits pass the 12 residual checks. We next ask whether the standardised residuals from the Gaussian models still have heavier tails than a normal distribution.
+
+```{r}
+#| label: tbl-gaussian-jb
+#| tbl-cap: "Normality of standardised residuals from Gaussian fits"
+
+gaussian_jb <- bind_rows(lapply(names(volatility_fits), function(nm) {
+  fit <- volatility_fits[[nm]]
+  z <- as.numeric(residuals(fit, standardize = TRUE))
+  stopifnot(length(z) == length(r_train), all(is.finite(z)))
+  u <- z - mean(z)
+  m2 <- mean(u^2)
+  stopifnot(is.finite(m2), m2 > 0)
+  skew <- mean(u^3) / m2^(3/2)
+  excess <- mean(u^4) / m2^2 - 3
+  jb <- length(z) / 6 * (skew^2 + excess^2 / 4)
+  data.frame(Model = nm, Skewness = skew, Excess = excess,
+             JB = jb, P_Value = pchisq(jb, 2, lower.tail = FALSE))
+}))
+
+stopifnot(nrow(gaussian_jb) == 3L, all(is.finite(gaussian_jb$JB)))
+write.csv(gaussian_jb, file.path(tables_dir, "04_gaussian_jb.csv"),
+          row.names = FALSE)
+kable(gaussian_jb %>%
+        mutate(P_Value = format.pval(P_Value, digits = 4, eps = 1e-4)),
+      digits = 4, row.names = FALSE,
+      col.names = c("Model", "Skewness", "Excess kurtosis", "JB", "p-value"))
+```
+
+The Jarque–Bera test rejects normality for **`r sum(gaussian_jb$P_Value < 0.05)` of 3** Gaussian fits. Positive excess kurtosis remains after filtering volatility. We compare the two distributions directly using likelihood-based information criteria.
+
+## Does the extra distribution parameter help?
+
+The AIC, SBIC and HQIC values below are **per observation**. Lower is better. Notebook 03 used totals, so its printed criteria are on a different scale.
+
+```{r}
+#| label: tbl-innovation-distribution-comparison
+#| tbl-cap: "Information criteria across GARCH specifications and innovation distributions"
+
+distribution_comparison <- bind_rows(
+  bind_rows(Map(function(fit, name) model_ic(fit, name, "Gaussian"),
+                volatility_fits, names(volatility_fits))),
+  bind_rows(Map(function(fit, name) model_ic(fit, name, "Student-t"),
+                student_fits, names(student_fits)))
+) %>% arrange(Model, Distribution)
+
+stopifnot(all(distribution_comparison$Shape[
+  distribution_comparison$Distribution == "Student-t"] > 2))
+
+# The final comparison and CSV include eligibility from the preceding screen.
+distribution_comparison <- distribution_comparison %>%
+  left_join(diagnostic_summary %>%
+              select(Model, Distribution, Eligible),
+            by = c("Model", "Distribution"))
+write.csv(distribution_comparison,
+          file.path(tables_dir, "04_innovation_distribution_comparison.csv"),
+          row.names = FALSE)
+write.csv(distribution_comparison %>% filter(Distribution == "Gaussian") %>%
+            select(-Distribution, -Shape),
+          file.path(tables_dir, "04_asymmetric_model_comparison.csv"),
+          row.names = FALSE)
+
+kable(distribution_comparison %>%
+        mutate(Eligible = ifelse(Eligible, "Yes", "No")),
+      digits = 6, row.names = FALSE,
+      col.names = c("Model", "Distribution", "AIC", "SBIC", "HQIC",
+                    "Shape (nu)", "Diagnostics pass"))
+```
+
+Student-t innovations lower all three criteria within each family, even after the penalty for estimating the degrees of freedom. The fitted shape parameters exceed four, allowing finite fourth moments for the standardised innovations. The symmetric density leaves conditional skewness unmodelled.
+
+## How does the sign matter?
+
+```{r}
+#| label: tbl-asymmetry-inference
+#| tbl-cap: "Robust inference for asymmetric shock-response parameters"
+
+all_candidate_parameters <- bind_rows(
+  bind_rows(Map(function(fit, name) robust_parameters(fit, name, "Gaussian"),
+                volatility_fits, names(volatility_fits))),
+  bind_rows(Map(function(fit, name) robust_parameters(fit, name, "Student-t"),
+                student_fits, names(student_fits)))
+)
+
+asymmetry_summary <- all_candidate_parameters %>%
+  filter((Model == "GJR-GARCH(1,1)" & Parameter == "gamma1") |
+           (Model == "EGARCH(1,1)" & Parameter == "alpha1")) %>%
+  mutate(Leverage_Supported = ifelse(
+    (Model == "GJR-GARCH(1,1)" & Estimate > 0 & Robust_P < 0.05) |
+    (Model == "EGARCH(1,1)" & Estimate < 0 & Robust_P < 0.05),
+    "Yes", "No")) %>%
+  select(Model, Distribution, Parameter, Estimate, Robust_P, Leverage_Supported)
+
+write.csv(all_candidate_parameters,
+          file.path(tables_dir, "04_candidate_parameter_estimates.csv"),
+          row.names = FALSE)
+write.csv(asymmetry_summary,
+          file.path(tables_dir, "04_asymmetry_summary.csv"),
+          row.names = FALSE)
+write.csv(all_candidate_parameters %>%
+            filter(Distribution == "Gaussian", Model != "GARCH(1,1)"),
+          file.path(tables_dir, "04_asymmetric_parameters.csv"), row.names = FALSE)
+write.csv(all_candidate_parameters %>% filter(Distribution == "Student-t"),
+          file.path(tables_dir, "04_student_parameters.csv"), row.names = FALSE)
+
+kable(
+  asymmetry_summary %>%
+    mutate(
+      Model = dplyr::recode(Model, "GJR-GARCH(1,1)" = "GJR-GARCH",
+                     "EGARCH(1,1)" = "EGARCH"),
+      Robust_P = format_p(Robust_P)
+    ),
+  digits = 6, row.names = FALSE,
+  col.names = c("Model", "Distribution", "Sign parameter", "Estimate",
+                "Robust p-value", "Leverage supported")
+)
+```
+
+The positive GJR threshold and negative EGARCH sign coefficient point to the same conclusion. A negative shock raises next-day variance more than an equally large positive shock. GJR models variance using raw shocks, while EGARCH models log variance using standardised shocks. The coefficient sizes are therefore on different scales.
+
+```{r}
+#| label: tbl-asymmetric-student-parameters
+#| tbl-cap: "GJR-GARCH and EGARCH with Student-t innovations: robust parameter estimates"
+
+asymmetric_student_parameters <- all_candidate_parameters %>%
+  filter(Distribution == "Student-t", Model != "GARCH(1,1)") %>%
+  mutate(Significant_5pct = ifelse(Robust_P < 0.05, "Yes", "No"))
+
+kable(
+  asymmetric_student_parameters %>%
+    transmute(
+      Model = dplyr::recode(Model, "GJR-GARCH(1,1)" = "GJR-GARCH",
+                     "EGARCH(1,1)" = "EGARCH"),
+      Parameter, Estimate, Robust_SE,
+      Robust_P = format_p(Robust_P), Significant_5pct
+    ),
+  digits = 6, row.names = FALSE,
+  col.names = c("Model", "Parameter", "Estimate", "Robust SE",
+                "Robust p-value", "Significant at 5%")
+)
+```
+
+```{r}
+#| label: tbl-volatility-persistence
+#| tbl-cap: "Gaussian GARCH models: persistence and model-specific half-life"
+
+persistence_results <- bind_rows(lapply(names(volatility_fits), function(name) {
+  fit <- volatility_fits[[name]]
+  data.frame(Model = name,
+             Persistence = as.numeric(rugarch::persistence(fit)),
+             Half_Life = as.numeric(rugarch::halflife(fit)))
+}))
+stopifnot(all(is.finite(persistence_results$Persistence)),
+          all(is.finite(persistence_results$Half_Life)))
+write.csv(persistence_results,
+          file.path(tables_dir, "04_volatility_persistence.csv"), row.names = FALSE)
+kable(persistence_results, digits = 4, row.names = FALSE,
+      col.names = c("Model", "Persistence", "Half-life (trading days)"))
+```
+
+The half-lives above refer to variance for GARCH and GJR-GARCH and to log variance for EGARCH. The estimates summarise the whole estimation period, which includes both market crises and quieter years. We do not assume that the response coefficients were stable in every subperiod.
+
+# Choosing the mean at variance order (1,1)
+
+## Joint ARMA and EGARCH estimation
+
+Under changing volatility, a given return surprise carries less weight in a high-volatility period. We therefore re-estimate the mean parameters together with the variance equation. The constant mean is the SBIC benchmark from Notebook 03. ARMA(2,3) won on HQIC, ARMA(3,2) was close, and ARMA(5,4) won on AIC.
+
+```{r}
+#| label: tbl-joint-arma-egarch-comparison
+#| tbl-cap: "Joint ARMA–EGARCH(1,1) Student-t model comparison"
+
+mean_candidates <- list("ARMA(0,0)" = c(0, 0),
+                        "ARMA(2,3)" = c(2, 3),
+                        "ARMA(3,2)" = c(3, 2),
+                        "ARMA(5,4)" = c(5, 4))
+
+joint_egarch_fits <- list("ARMA(0,0)" = student_fits[["EGARCH(1,1)"]])
+for (name in names(mean_candidates)[-1]) {
+  order <- mean_candidates[[name]]
+  joint_egarch_fits[name] <- list(tryCatch(
+    fit_volatility("eGARCH", "std", arma_order = order),
+    error = function(e) {
+      warning(paste(name, conditionMessage(e)))
+      NULL
+    }
+  ))
+}
+
+joint_comparison <- bind_rows(lapply(names(joint_egarch_fits), function(name) {
+  fit <- joint_egarch_fits[[name]]
+  converged <- !is.null(fit) && rugarch::convergence(fit) == 0
+  ic <- if (converged) as.numeric(rugarch::infocriteria(fit)) else rep(NA_real_, 4)
+  data.frame(Mean_Model = name, Converged = ifelse(converged, "Yes", "No"),
+             AIC = ic[1], SBIC = ic[2], HQIC = ic[4])
+}))
+
+saveRDS(joint_egarch_fits,
+        file.path(models_dir, "04_joint_arma_egarch_student_fits.rds"))
+write.csv(joint_comparison,
+          file.path(tables_dir, "04_joint_arma_egarch_comparison.csv"),
+          row.names = FALSE)
+kable(joint_comparison, digits = 6, row.names = FALSE,
+      col.names = c("Conditional mean", "Converged", "AIC", "SBIC", "HQIC"))
+```
+
+## Why inspect ARMA(5,4) closely?
+
+The nine lag coefficients can offset one another. We check the roots of $1-\sum_i\phi_i x^i$ and $1+\sum_j\theta_j x^j$. All AR and MA roots must lie strictly outside the unit circle. The coefficients can change when we fit the variance equation jointly.
+
+```{r}
+#| label: tbl-arma54-parameter-diagnostics
+#| tbl-cap: "ARMA(5,4)–EGARCH Student-t: robust parameter estimates"
+
+arma54_fit <- joint_egarch_fits[["ARMA(5,4)"]]
+stopifnot(!is.null(arma54_fit), rugarch::convergence(arma54_fit) == 0)
+
+# Estimates remain informative about the fit even if inference is unavailable.
+mat54 <- arma54_fit@fit$robust.matcoef
+est54 <- coef(arma54_fit)
+valid54 <- is.matrix(mat54) && ncol(mat54) >= 4 &&
+  all(names(est54) %in% rownames(mat54))
+arma54_parameters <- data.frame(
+  Model = "ARMA(5,4)–EGARCH", Distribution = "Student-t",
+  Parameter = names(est54), Estimate = unname(est54),
+  Robust_SE = if (valid54) mat54[names(est54), 2] else NA_real_,
+  Robust_P = if (valid54) mat54[names(est54), 4] else NA_real_,
+  row.names = NULL
+) %>%
+  mutate(Significant_5pct = ifelse(Robust_P < 0.05, "Yes", "No"))
+
+write.csv(arma54_parameters,
+          file.path(tables_dir, "04_joint_arma54_parameters.csv"),
+          row.names = FALSE)
+
+kable(
+  arma54_parameters %>%
+    transmute(Parameter, Estimate, Robust_SE,
+              Robust_P = format_p(Robust_P), Significant_5pct),
+  digits = 6, row.names = FALSE,
+  col.names = c("Parameter", "Estimate", "Robust SE",
+                "Robust p-value", "Significant at 5%")
+)
+```
+
+```{r}
+#| label: tbl-arma54-stability
+#| tbl-cap: "ARMA(5,4) characteristic-root assessment"
+
+arma54_coeff <- coef(arma54_fit)
+ar_coeff <- as.numeric(arma54_coeff[paste0("ar", 1:5)])
+ma_coeff <- as.numeric(arma54_coeff[paste0("ma", 1:4)])
+ar_roots <- polyroot(c(1, -ar_coeff))
+ma_roots <- polyroot(c(1, ma_coeff))
+
+root_details <- bind_rows(
+  data.frame(Polynomial = "AR", Root = seq_along(ar_roots),
+             Modulus = Mod(ar_roots)),
+  data.frame(Polynomial = "MA", Root = seq_along(ma_roots),
+             Modulus = Mod(ma_roots))
+) %>% mutate(Outside_Unit_Circle = Modulus > 1)
+
+root_summary <- root_details %>%
+  group_by(Polynomial) %>%
+  summarise(Minimum_Modulus = min(Modulus),
+            Roots_Not_Outside = sum(!Outside_Unit_Circle),
+            .groups = "drop")
+
+write.csv(root_details,
+          file.path(tables_dir, "04_joint_arma54_roots.csv"),
+          row.names = FALSE)
+kable(root_summary, digits = 7, row.names = FALSE,
+      col.names = c("Polynomial", "Minimum root modulus", "Roots on or inside unit circle"))
+```
+
+The numerical check is separate. We require a finite value of the Hessian conditioning indicator `condH` in `rugarch`. A non-finite value casts doubt on parameter inference. A finite value meets this screening rule but cannot guarantee a reliable optimum.
+
+## Is a constant mean worth estimating?
+
+ARMA(0,0) estimates a daily mean. Fixing that mean at zero saves one parameter and makes every one-step return point forecast zero. Both specifications allow volatility to change daily.
+
+```{r}
+#| label: tbl-egarch-mean-comparison
+#| tbl-cap: "Constant-mean versus zero-mean EGARCH(1,1) Student-t"
+
+zero_mean_fit <- fit_volatility("eGARCH", "std", include_mean = FALSE)
+stopifnot(rugarch::convergence(zero_mean_fit) == 0,
+          all(is.finite(coef(zero_mean_fit))))
+
+mean_comparison_fits <- list(
+  "Constant Mean" = student_fits[["EGARCH(1,1)"]],
+  "Zero Mean" = zero_mean_fit
+)
+
+mean_comparison <- bind_rows(lapply(names(mean_comparison_fits), function(name) {
+  fit <- mean_comparison_fits[[name]]
+  ic <- as.numeric(rugarch::infocriteria(fit))
+  data.frame(Model = name, AIC = ic[1], SBIC = ic[2], HQIC = ic[4],
+             CondH = as.numeric(fit@fit$condH))
+}))
+
+write.csv(mean_comparison,
+          file.path(tables_dir, "04_egarch_mean_comparison.csv"), row.names = FALSE)
+kable(mean_comparison, digits = 6, row.names = FALSE,
+      col.names = c("Conditional mean", "AIC", "SBIC", "HQIC", "condH"))
+```
+
+The estimated constant in Student-t EGARCH(1,1) is **`r sprintf("%.4f", coef(student_fits[["EGARCH(1,1)"]])["mu"])`%** per day. Its robust p-value is **`r round(student_fits[["EGARCH(1,1)"]]@fit$robust.matcoef["mu", 4], 3)`**. The modest likelihood gain from estimating the mean does not cover the additional parameter penalty.
+
+## Joint screening
+
+We compare five EGARCH mean specifications and four GJR-GARCH specifications. The high-order ARMA(5,4) check is confined to EGARCH. This is a targeted comparison of nine fits.
+
+For a dynamic ARMA($p,q$) mean we also run Ljung–Box tests at orders $m>p+q$ with $m-p-q$ degrees of freedom. The table reports whether each fit passes the root, serial correlation and remaining ARCH checks. Eligibility also requires convergence, finite criteria and finite `condH`.
+
+```{r}
+#| label: fit-matched-gjr-mean-candidates
+#| warning: false
+
+# Compare four mean equations under Student-t GJR-GARCH.
+safe_joint_fit <- function(family, order, include_mean = TRUE) {
+  tryCatch(
+    fit_volatility(family, "std", arma_order = order,
+                   include_mean = include_mean),
+    error = function(e) {
+      warning(sprintf("Joint %s ARMA(%d,%d): %s",
+                      family, order[1], order[2], conditionMessage(e)))
+      NULL
+    }
+  )
+}
+
+gjr_joint_fits <- list(
+  "ARMA(0,0)" = student_fits[["GJR-GARCH(1,1)"]],
+  "ARMA(2,3)" = safe_joint_fit("gjrGARCH", c(2, 3)),
+  "ARMA(3,2)" = safe_joint_fit("gjrGARCH", c(3, 2)),
+  "Zero mean" = safe_joint_fit("gjrGARCH", c(0, 0), FALSE)
+)
+
+joint_fit_specs <- c(
+  lapply(names(joint_egarch_fits), function(name) {
+    list(Family = "EGARCH", Mean = name, Fit = joint_egarch_fits[[name]])
+  }),
+  list(list(Family = "EGARCH", Mean = "Zero mean", Fit = zero_mean_fit)),
+  lapply(names(gjr_joint_fits), function(name) {
+    list(Family = "GJR-GARCH", Mean = name, Fit = gjr_joint_fits[[name]])
+  })
+)
+
+saveRDS(gjr_joint_fits,
+        file.path(models_dir, "04_joint_arma_gjr_student_fits.rds"))
+```
+
+```{r}
+#| label: tbl-joint-adequacy-screen
+#| tbl-cap: "Joint model checks. TRUE indicates a pass in each column."
+
+screen_one_joint_fit <- function(item) {
+  family <- item$Family
+  mean_name <- item$Mean
+  fit <- item$Fit
+  converged <- !is.null(fit) &&
+    tryCatch(rugarch::convergence(fit) == 0, error = function(e) FALSE)
+
+  record <- data.frame(
+    Variance = family, Mean = mean_name,
+    Converged = converged,
+    AR_Min_Root = NA_real_, MA_Min_Root = NA_real_,
+    Roots_OK = FALSE, CondH = NA_real_, Hessian_OK = FALSE,
+    Min_LB_z = NA_real_, Min_Adjusted_LB_z = NA_real_,
+    Min_LB_z2 = NA_real_, Min_ARCH_LM = NA_real_,
+    White_Noise_OK = FALSE, No_ARCH_OK = FALSE,
+    Eligible = FALSE, AIC = NA_real_, SBIC = NA_real_, HQIC = NA_real_
+  )
+  if (!isTRUE(converged)) {
+    return(list(summary = record, lb = NULL, arch = NULL))
+  }
+
+  pars <- coef(fit)
+  ar_terms <- grep("^ar[0-9]+$", names(pars), value = TRUE)
+  ma_terms <- grep("^ma[0-9]+$", names(pars), value = TRUE)
+  if (length(ar_terms))
+    record$AR_Min_Root <- min(Mod(polyroot(c(1, -as.numeric(pars[ar_terms])))))
+  if (length(ma_terms))
+    record$MA_Min_Root <- min(Mod(polyroot(c(1, as.numeric(pars[ma_terms])))))
+  record$Roots_OK <- (is.na(record$AR_Min_Root) || record$AR_Min_Root > 1) &&
+    (is.na(record$MA_Min_Root) || record$MA_Min_Root > 1)
+  condh <- suppressWarnings(as.numeric(fit@fit$condH))
+  if (length(condh) == 1) record$CondH <- condh
+  record$Hessian_OK <- is.finite(record$CondH)
+
+  diagnostic <- tryCatch(
+    model_diagnostics(fit, paste(family, mean_name, sep = " / "), "Student-t"),
+    error = function(e) {
+      warning(sprintf("Diagnostics unavailable for %s %s: %s",
+                      family, mean_name, conditionMessage(e)))
+      NULL
+    }
+  )
+  adjusted_lb <- NULL
+  if (!is.null(diagnostic)) {
+    # The ARMA degrees-of-freedom adjustment is meaningful only
+    # at lags strictly greater than the number of AR and MA coefficients.
+    n_arma <- length(ar_terms) + length(ma_terms)
+    adjusted_lags <- lags_to_test[lags_to_test > n_arma]
+    z <- as.numeric(residuals(fit, standardize = TRUE))
+    adjusted_lb <- bind_rows(lapply(adjusted_lags, function(m) {
+      test <- Box.test(z, lag = m, type = "Ljung-Box", fitdf = n_arma)
+      data.frame(Variance = family, Mean = mean_name, Lag = m,
+                 ARMA_DF_Used = n_arma,
+                 Q_Statistic = as.numeric(test$statistic),
+                 Reference_DF = as.numeric(test$parameter),
+                 P_Value = test$p.value)
+    }))
+    record$Min_Adjusted_LB_z <- min(adjusted_lb$P_Value)
+    adjusted_white_noise_ok <- all(is.finite(adjusted_lb$P_Value)) &&
+      all(adjusted_lb$P_Value > 0.05)
+
+    p_z <- diagnostic$lb$P_Value[
+      diagnostic$lb$Series == "Standardised"]
+    p_z2 <- diagnostic$lb$P_Value[
+      diagnostic$lb$Series == "Squared standardised"]
+    p_arch <- diagnostic$arch$P_Value
+    record$Min_LB_z <- min(p_z)
+    record$Min_LB_z2 <- min(p_z2)
+    record$Min_ARCH_LM <- min(p_arch)
+    record$White_Noise_OK <- all(is.finite(p_z)) && all(p_z > 0.05) &&
+      adjusted_white_noise_ok
+    record$No_ARCH_OK <- all(is.finite(c(p_z2, p_arch))) &&
+      all(c(p_z2, p_arch) > 0.05)
+  }
+
+  ic <- tryCatch(as.numeric(rugarch::infocriteria(fit)),
+                 error = function(e) rep(NA_real_, 4))
+  record$AIC <- ic[1]; record$SBIC <- ic[2]; record$HQIC <- ic[4]
+  record$Eligible <- isTRUE(record$Roots_OK) &&
+    isTRUE(record$Hessian_OK) &&
+    isTRUE(record$White_Noise_OK) && isTRUE(record$No_ARCH_OK) &&
+    all(is.finite(c(record$AIC, record$SBIC, record$HQIC)))
+
+  list(summary = record,
+       lb = if (!is.null(diagnostic)) diagnostic$lb else NULL,
+       arch = if (!is.null(diagnostic)) diagnostic$arch else NULL,
+       adjusted_lb = adjusted_lb)
+}
+
+joint_screen_results <- lapply(joint_fit_specs, screen_one_joint_fit)
+joint_screen_summary <- bind_rows(lapply(joint_screen_results, `[[`, "summary"))
+joint_lb_details <- bind_rows(lapply(joint_screen_results, `[[`, "lb"))
+joint_arch_details <- bind_rows(lapply(joint_screen_results, `[[`, "arch"))
+joint_adjusted_lb <- bind_rows(lapply(joint_screen_results, `[[`, "adjusted_lb"))
+
+write.csv(joint_screen_summary,
+          file.path(tables_dir, "04_joint_model_admissibility.csv"), row.names = FALSE)
+write.csv(joint_lb_details,
+          file.path(tables_dir, "04_joint_ljung_box_detailed.csv"), row.names = FALSE)
+write.csv(joint_arch_details,
+          file.path(tables_dir, "04_joint_arch_lm_detailed.csv"), row.names = FALSE)
+write.csv(joint_adjusted_lb,
+          file.path(tables_dir, "04_joint_arma_adjusted_ljung_box.csv"), row.names = FALSE)
+
+kable(joint_screen_summary %>%
+        transmute(Variance, Mean, Roots = Roots_OK,
+                  condH = ifelse(Hessian_OK, sprintf("%.3f", CondH), "Non-finite"),
+                  Serial = White_Noise_OK, ARCH = No_ARCH_OK, Eligible),
+      row.names = FALSE)
+```
+
+```{r}
+#| label: fit-notes
+#| echo: false
+#| results: asis
+
+if (length(fit_log$warnings)) {
+  cat("**Optimisation notes**\n\n")
+  for (note in unique(fit_log$warnings)) cat("- ", note, "\n", sep = "")
+  cat("\nThe ARMA starting-value calculation and the final joint optimisation ",
+      "have separate convergence diagnostics. The table reports the final fits.\n\n",
+      sep = "")
+}
+```
+
+**`r sum(joint_screen_summary$Eligible)` of `r nrow(joint_screen_summary)` fits** qualify. Among the dynamic EGARCH fits, **`r sum(with(joint_screen_summary, Variance == "EGARCH" & !Hessian_OK & White_Noise_OK & No_ARCH_OK & Roots_OK))`** pass the root and residual checks but have non-finite `condH`. An attractive AIC alone cannot qualify a fit. These exclusions apply to the fitted solutions.
+
+```{r}
+#| label: tbl-eligible-joint-information-criteria
+#| tbl-cap: "Information criteria for eligible joint Student-t mean–variance models"
+
+eligible_joint <- joint_screen_summary %>%
+  filter(Eligible) %>%
+  arrange(SBIC, AIC, HQIC)
+stopifnot(nrow(eligible_joint) > 0)
+kable(select(eligible_joint, Variance, Mean, AIC, SBIC, HQIC),
+      digits = 6, row.names = FALSE)
+stage1_winners <- vapply(c("AIC", "SBIC", "HQIC"), function(k) {
+  i <- which.min(eligible_joint[[k]])
+  paste(eligible_joint$Mean[i], eligible_joint$Variance[i])
+}, character(1))
+if (!all(stage1_winners == "Zero mean EGARCH")) {
+  warning("The fixed-order ranking changed. Inspect the eligible fits before choosing the variance family.")
+}
+```
+
+The fixed-order comparison favours **zero-mean Student-t EGARCH(1,1)**. It wins on **`r sum(stage1_winners == "Zero mean EGARCH")` of 3** information criteria among eligible fits. The zero restriction is a parsimonious forecasting choice. It does not establish that the true expected return is zero.
+
+## Benchmark estimates and diagnostics
+
+```{r}
+#| label: tbl-final-egarch-parameters
+#| tbl-cap: "Stage 1 zero-mean EGARCH(1,1) Student-t: robust parameter estimates"
+
+final_parameters <- robust_parameters(zero_mean_fit,
+                                      "EGARCH(1,1)", "Student-t") %>%
+  mutate(Significant_5pct = ifelse(Robust_P < 0.05, "Yes", "No"))
+
+write.csv(final_parameters,
+          file.path(tables_dir, "04_final_egarch_parameters.csv"), row.names = FALSE)
+kable(final_parameters %>%
+        transmute(Parameter, Estimate, Robust_SE,
+                  Robust_P = format_p(Robust_P), Significant_5pct),
+      digits = 6, row.names = FALSE,
+      col.names = c("Parameter", "Estimate", "Robust SE",
+                    "Robust p-value", "Significant at 5%"))
+```
+
+```{r}
+#| label: tbl-final-diagnostics
+#| tbl-cap: "Fixed-order EGARCH(1,1) benchmark: Ljung–Box and ARCH-LM diagnostics"
+
+final_diag <- model_diagnostics(zero_mean_fit, "EGARCH(1,1)", "Student-t")
+final_lb_results <- final_diag$lb
+final_arch_results <- final_diag$arch
+
+write.csv(final_lb_results,
+          file.path(tables_dir, "04_final_egarch_lb.csv"), row.names = FALSE)
+write.csv(final_arch_results,
+          file.path(tables_dir, "04_final_egarch_arch_lm.csv"), row.names = FALSE)
+
+final_diagnostic_table <- bind_rows(
+  final_lb_results %>%
+    transmute(Test = ifelse(Series == "Standardised",
+                            "Ljung–Box: z", "Ljung–Box: z²"),
+              Lag, Statistic = Q_Statistic, DF, P_Value),
+  final_arch_results %>%
+    transmute(Test = "ARCH-LM", Lag, Statistic = LM_Statistic, DF, P_Value)
+) %>%
+  mutate(Decision = ifelse(P_Value < 0.05, "Reject", "Do not reject"))
+
+kable(final_diagnostic_table %>% mutate(P_Value = format_p(P_Value)),
+      digits = 4, row.names = FALSE,
+      col.names = c("Test", "Lag", "Statistic", "DF", "p-value", "5% decision"))
+```
+
+```{r}
+#| label: save-selected-model
+#| include: false
+
+# Retain EGARCH(1,1) as the lower-order benchmark for Notebook 05.
+
+saveRDS(zero_mean_fit,
+        file.path(models_dir, "04_selected_egarch_student_fit.rds"))
+```
+
+We retain this model as the benchmark and investigate whether a longer shock history earns its extra parameters.
+
+# Choosing the EGARCH order
+
+## Nine candidate orders
+
+In EGARCH($p,q$), $p$ counts shock lags and $q$ counts log-variance lags. Each shock lag adds a sign and a magnitude coefficient. We vary both orders from one to three while holding the mean, innovation distribution and estimation dates fixed. Higher-order GJR-GARCH models fall outside this search.
+
+```{r}
+#| label: egarch-order-grid-estimation
+
+egarch_grid <- expand.grid(
+  ARCH_Lags = 1:3,
+  GARCH_Lags = 1:3
+)
+
+# Reuse the fitted EGARCH(1,1) model.
+egarch_order_fits <- list(
+  "EGARCH(1,1)" = zero_mean_fit
+)
+
+# Estimate the remaining eight specifications.
+for (i in seq_len(nrow(egarch_grid))) {
+
+  p <- egarch_grid$ARCH_Lags[i]
+  q <- egarch_grid$GARCH_Lags[i]
+
+  model_name <- sprintf("EGARCH(%d,%d)", p, q)
+
+  if (p == 1 && q == 1) next
+
+  spec <- rugarch::ugarchspec(
+    variance.model = list(
+      model = "eGARCH",
+      garchOrder = c(p, q)
+    ),
+    mean.model = list(
+      armaOrder = c(0, 0),
+      include.mean = FALSE
+    ),
+    distribution.model = "std"
+  )
+
+  fit <- tryCatch(
+    rugarch::ugarchfit(
+      spec = spec,
+      data = r_train,
+      solver = "hybrid"
+    ),
+    error = function(e) {
+      message(model_name, ": ", conditionMessage(e))
+      NULL
+    }
+  )
+
+  egarch_order_fits[model_name] <- list(fit)
+}
+
+# Preliminary comparison: convergence and information criteria.
+egarch_order_comparison <- dplyr::bind_rows(
+  lapply(seq_len(nrow(egarch_grid)), function(i) {
+
+    p <- egarch_grid$ARCH_Lags[i]
+    q <- egarch_grid$GARCH_Lags[i]
+
+    model_name <- sprintf("EGARCH(%d,%d)", p, q)
+    fit <- egarch_order_fits[[model_name]]
+
+    converged <- !is.null(fit) &&
+      rugarch::convergence(fit) == 0
+
+    ic <- rep(NA_real_, 4)
+    condh <- NA_real_
+    n_parameters <- NA_integer_
+
+    if (converged) {
+      ic <- tryCatch(
+        as.numeric(rugarch::infocriteria(fit)),
+        error = function(e) rep(NA_real_, 4)
+      )
+
+      condh_value <- suppressWarnings(
+        as.numeric(fit@fit$condH)
+      )
+
+      if (length(condh_value) == 1) {
+        condh <- condh_value
+      }
+
+      n_parameters <- length(coef(fit))
+    }
+
+    data.frame(
+      Model = model_name,
+      ARCH_Lags = p,
+      GARCH_Lags = q,
+      Converged = converged,
+      Parameters = n_parameters,
+      AIC = ic[1],
+      SBIC = ic[2],
+      HQIC = ic[4],
+      CondH = condh
+    )
+  })
+)
+
+write.csv(
+  egarch_order_comparison,
+  file.path(tables_dir, "04_egarch_order_grid_comparison.csv"),
+  row.names = FALSE
+)
+
+# Concise on-page table; the CSV retains both explicit lag-order columns.
+knitr::kable(
+  egarch_order_comparison %>%
+    dplyr::select(Model, Converged, Parameters, AIC, SBIC, HQIC, CondH),
+  digits = 6,
+  row.names = FALSE
+)
+```
+
+## Residual and numerical checks
+
+```{r}
+#| label: egarch-order-diagnostic-screen
+#| warning: false
+
+egarch_order_screen_results <- lapply(
+  seq_len(nrow(egarch_grid)),
+  function(i) {
+
+    p <- egarch_grid$ARCH_Lags[i]
+    q <- egarch_grid$GARCH_Lags[i]
+
+    model_name <- sprintf("EGARCH(%d,%d)", p, q)
+
+    screen_one_joint_fit(list(
+      Family = model_name,
+      Mean = "Zero mean",
+      Fit = egarch_order_fits[[model_name]]
+    ))
+  }
+)
+
+egarch_order_screen <- dplyr::bind_rows(
+  lapply(egarch_order_screen_results, function(x) x$summary)
+) %>%
+  dplyr::transmute(
+    Model = Variance,
+    Converged,
+    CondH,
+    Hessian_OK,
+    Min_LB_z,
+    Min_LB_z2,
+    Min_ARCH_LM,
+    Residuals_OK = White_Noise_OK & No_ARCH_OK,
+    Preliminary_Eligible = Eligible,
+    AIC,
+    SBIC,
+    HQIC
+  )
+
+write.csv(
+  egarch_order_screen,
+  file.path(tables_dir, "04_egarch_order_preliminary_screen.csv"),
+  row.names = FALSE
+)
+
+# Preserve the underlying 12 diagnostic tests per fitted candidate.
+write.csv(
+  dplyr::bind_rows(lapply(egarch_order_screen_results, `[[`, "lb")),
+  file.path(tables_dir, "04_egarch_order_ljung_box_detailed.csv"),
+  row.names = FALSE
+)
+write.csv(
+  dplyr::bind_rows(lapply(egarch_order_screen_results, `[[`, "arch")),
+  file.path(tables_dir, "04_egarch_order_arch_lm_detailed.csv"),
+  row.names = FALSE
+)
+
+# The full criteria and gate fields remain available in the CSV.
+knitr::kable(
+  egarch_order_screen %>%
+    dplyr::select(Model, CondH, Min_LB_z, Min_LB_z2,
+                  Min_ARCH_LM, Preliminary_Eligible),
+  digits = 6,
+  row.names = FALSE
+)
+```
+
+All nine fits pass the residual checks. The numerical screen excludes **`r paste(egarch_order_screen$Model[!egarch_order_screen$Hessian_OK], collapse = ", ")`** because `condH` is non-finite.
+
+## Stability and additional coefficients
+
+We require every root of $1-\sum_{j=1}^q\beta_j x^j$ to lie outside the unit circle. This checks stability of the autoregressive part of log variance. We also inspect the robust p-values for individual added coefficients.
+
+```{r}
+#| label: egarch-order-stability-significance
+
+eligible_models <- egarch_order_screen %>%
+  dplyr::filter(Preliminary_Eligible) %>%
+  dplyr::pull(Model)
+
+# 1. Check the roots of the log-variance persistence polynomial.
+egarch_order_stability <- dplyr::bind_rows(
+  lapply(eligible_models, function(model_name) {
+
+    fit <- egarch_order_fits[[model_name]]
+    pars <- coef(fit)
+
+    beta_names <- grep("^beta[0-9]+$", names(pars), value = TRUE)
+    beta_names <- beta_names[
+      order(as.integer(sub("beta", "", beta_names)))
+    ]
+
+    beta_coefficients <- as.numeric(pars[beta_names])
+
+    roots <- polyroot(c(1, -beta_coefficients))
+    min_root <- min(Mod(roots))
+
+    data.frame(
+      Model = model_name,
+      Min_Beta_Root = min_root,
+      LogVariance_AR_Stable = is.finite(min_root) && min_root > 1
+    )
+  })
+)
+
+knitr::kable(
+  egarch_order_stability,
+  digits = 6,
+  row.names = FALSE
+)
+
+# 2. Examine only coefficients added beyond EGARCH(1,1).
+base_parameters <- c(
+  "omega", "alpha1", "beta1", "gamma1", "shape"
+)
+
+egarch_added_parameters <- dplyr::bind_rows(
+  lapply(eligible_models, function(model_name) {
+
+    fit <- egarch_order_fits[[model_name]]
+    pars <- coef(fit)
+
+    added <- setdiff(names(pars), base_parameters)
+
+    if (length(added) == 0) return(NULL)
+
+    mat <- fit@fit$robust.matcoef
+
+    robust_p <- vapply(added, function(parameter) {
+      if (is.null(mat) ||
+          !(parameter %in% rownames(mat))) {
+        return(NA_real_)
+      }
+      as.numeric(mat[parameter, 4])
+    }, numeric(1))
+
+    data.frame(
+      Model = model_name,
+      Parameter = added,
+      Estimate = as.numeric(pars[added]),
+      Robust_P = robust_p,
+      Significant_5pct = ifelse(is.finite(robust_p), ifelse(robust_p < 0.05, "Yes", "No"), NA)
+    )
+  })
+)
+
+write.csv(
+  egarch_order_stability,
+  file.path(tables_dir, "04_egarch_order_persistence_roots.csv"),
+  row.names = FALSE
+)
+write.csv(
+  egarch_added_parameters,
+  file.path(tables_dir, "04_egarch_order_added_coefficients.csv"),
+  row.names = FALSE
+)
+
+knitr::kable(
+  egarch_added_parameters,
+  digits = 6,
+  row.names = FALSE
+)
+```
+
+## Do the additional shock lags help?
+
+Each likelihood-ratio test asks whether the two coefficients at the new shock lag are jointly zero. We compare twice the log-likelihood improvement with a $\chi^2_2$ reference distribution. The p-values are approximate and exploratory because we inspect multiple orders.
+
+```{r}
+#| label: egarch-order-lr-tests
+
+lr_pairs <- list(
+  c("EGARCH(1,1)", "EGARCH(2,1)"),
+  c("EGARCH(2,1)", "EGARCH(3,1)")
+)
+
+egarch_lr_tests <- dplyr::bind_rows(
+  lapply(lr_pairs, function(pair) {
+
+    small <- egarch_order_fits[[pair[1]]]
+    large <- egarch_order_fits[[pair[2]]]
+
+    ll_small <- as.numeric(rugarch::likelihood(small))
+    ll_large <- as.numeric(rugarch::likelihood(large))
+
+    df <- length(coef(large)) - length(coef(small))
+    lr <- 2 * (ll_large - ll_small)
+
+    stopifnot(
+      is.finite(lr),
+      df > 0
+    )
+
+    data.frame(
+      Comparison = paste(pair, collapse = " vs "),
+      LR_Statistic = lr,
+      DF = df,
+      P_Value = if (lr >= 0) {
+        pchisq(lr, df = df, lower.tail = FALSE)
+      } else {
+        NA_real_
+      },
+      Reject_5pct = lr >= 0 &&
+        pchisq(lr, df = df, lower.tail = FALSE) < 0.05
+    )
+  })
+)
+
+write.csv(
+  egarch_lr_tests,
+  file.path(tables_dir, "04_egarch_order_nested_lr_tests.csv"),
+  row.names = FALSE
+)
+
+knitr::kable(
+  egarch_lr_tests,
+  digits = 6,
+  row.names = FALSE
+)
+```
+
+The second shock lag improves fit ($p = `r sprintf("%.6f", egarch_lr_tests$P_Value[1])`$). The third adds less evidence ($p = `r sprintf("%.4f", egarch_lr_tests$P_Value[2])`$).
+
+## Order selection
+
+```{r}
+#| label: order-rankings
+ranked <- merge(egarch_order_screen, egarch_order_stability, by = "Model")
+ranked <- subset(ranked, Preliminary_Eligible & LogVariance_AR_Stable)
+stopifnot(nrow(ranked) > 0L)
+winners <- vapply(c("AIC", "SBIC", "HQIC"), function(k) {
+  as.character(ranked$Model[which.min(ranked[[k]])])
+}, character(1))
+aic_gap <- length(r_train) * (ranked$AIC[ranked$Model == "EGARCH(3,1)"] -
+                             ranked$AIC[ranked$Model == "EGARCH(2,1)"])
+knitr::kable(data.frame(Criterion = names(winners), Model = unname(winners)),
+             row.names = FALSE)
+```
+
+**`r nrow(ranked)` of 9** orders pass the screening rules. The AIC difference between EGARCH(3,1) and EGARCH(2,1) is only **`r sprintf("%.4f", aic_gap)`** on the total-sample scale. The two fits are effectively tied on AIC. SBIC and HQIC favour the seven-parameter EGARCH(2,1), and the likelihood-ratio comparison gives little support for two more parameters.
+
+The log likelihood for EGARCH(3,3) is **`r round(as.numeric(likelihood(egarch_order_fits[["EGARCH(3,3)"]])), 3)`**, compared with **`r round(as.numeric(likelihood(egarch_order_fits[["EGARCH(3,2)"]])), 3)`** for EGARCH(3,2). The larger specification can set its third persistence coefficient to zero, so a lower likelihood for the larger model warrants caution. Different initialisation and local optima can affect these comparisons. We interpret the rankings as comparisons of the solutions obtained.
+
+# Selected model and risk interpretation
+
+The estimation sample supports **zero-mean EGARCH(2,1) with standardised Student-t innovations**.
+
+$$
+\begin{aligned}
+R_t &= \sqrt{h_t}z_t, \\
+\log h_t &= \omega+\beta_1\log h_{t-1}
++\sum_{i=1}^{2}\left[\alpha_i z_{t-i}+\gamma_i(|z_{t-i}|-E|z|)\right].
+\end{aligned}
+$$
+
+```{r}
+#| label: tbl-egarch21-selected-parameters
+#| tbl-cap: "Robust parameter estimates for zero-mean Student-t EGARCH(2,1)"
+
+egarch21_fit <- egarch_order_fits[["EGARCH(2,1)"]]
+stopifnot(
+  !is.null(egarch21_fit),
+  rugarch::convergence(egarch21_fit) == 0,
+  isTRUE(egarch_order_screen$Preliminary_Eligible[
+    egarch_order_screen$Model == "EGARCH(2,1)"
+  ]),
+  isTRUE(egarch_order_stability$LogVariance_AR_Stable[
+    egarch_order_stability$Model == "EGARCH(2,1)"
+  ])
+)
+
+selected_order_parameters <- robust_parameters(
+  egarch21_fit, "EGARCH(2,1)", "Student-t"
+) %>% mutate(Significant_5pct = Robust_P < 0.05)
+
+write.csv(
+  selected_order_parameters,
+  file.path(tables_dir, "04_egarch21_selected_parameters.csv"),
+  row.names = FALSE
+)
+
+kable(
+  selected_order_parameters %>%
+    transmute(Parameter, Estimate, Robust_SE,
+              Robust_P = format_p(Robust_P),
+              Significant_5pct = ifelse(Significant_5pct, "Yes", "No")),
+  digits = 6, row.names = FALSE
+)
+```
+
+## Comparing equal-sized shocks
+
+Both sign coefficients are significant at 5% using robust standard errors. Neither magnitude coefficient clears that threshold individually. The likelihood-ratio test assesses the two second-lag coefficients jointly.
+
+At the same prior state, compare a standardised shock of $-1$ with one of $+1$. The magnitude terms cancel in the comparison. The ratio of the two next-day conditional standard deviations is $\exp(-\alpha_1)$.
+
+```{r}
+#| label: fig-shock-response
+#| fig-cap: "Next-day volatility relative to a zero shock, with the earlier shock and prior variance held fixed."
+
+b <- coef(egarch21_fit)
+x <- seq(-3, 3, by = 0.01)
+response <- function(z) exp((b["alpha1"] * z + b["gamma1"] * abs(z)) / 2)
+curve_data <- data.frame(Shock = x, Ratio = response(x))
+marks <- data.frame(Shock = c(-1, 1), Ratio = response(c(-1, 1)))
+ratio <- exp(-b["alpha1"])
+half_life <- log(0.5) / log(b["beta1"])
+stopifnot(isTRUE(all.equal(unname(ratio), marks$Ratio[1] / marks$Ratio[2])))
+
+impact <- ggplot(curve_data, aes(Shock, Ratio)) +
+  geom_hline(yintercept = 1, colour = "grey55", linetype = "dashed") +
+  geom_line(colour = "#16365C", linewidth = 1) +
+  geom_point(data = marks, colour = "#B3424C", size = 3) +
+  geom_text(data = marks, aes(label = sprintf("%.3f", Ratio)),
+            nudge_y = 0.06, colour = "#842E36", fontface = "bold") +
+  scale_x_continuous(breaks = -3:3) +
+  labs(title = "How the sign of a shock affects next-day volatility",
+       x = "Standardised shock", y = "Volatility relative to a zero shock") +
+  theme_minimal(base_size = 12) +
+  theme(panel.grid.minor = element_blank(),
+        plot.title = element_text(face = "bold", colour = "#16365C"))
+ggsave(file.path(figures_dir, "04_egarch21_shock_response.pdf"),
+       impact, width = 10, height = 5)
+impact
+```
+
+The negative shock gives **`r round(100 * (ratio - 1), 2)`% higher next-day volatility** than the positive shock. The positive second-lag sign coefficient partly offsets this difference on the following day. With subsequent standardised shocks held equal, the two-day volatility ratio is $\exp[-(\beta_1\alpha_1+\alpha_2)]$, or **`r round(exp(-(b["beta1"] * b["alpha1"] + b["alpha2"])), 3)`**.
+
+## Persistence and long-run risk
+
+The estimate $\beta_1 = `r round(b["beta1"], 5)`$ implies a **log-variance half-life of `r round(half_life, 1)` trading days**. This measures the decay of a change in log variance once the direct shock terms have passed.
+
+There is an important limit to this interpretation. For a large negative innovation, the first-lag shock term grows at rate $\gamma_1-\alpha_1>0$ in its absolute size. Exponentiating log variance makes the variance response grow exponentially, while the Student-t tail decays only polynomially. The fitted model therefore has **no finite unconditional return variance**, even though it gives finite one-step conditional variances at finite observed states. The half-life cannot be read as convergence to a finite long-run variance.
+
+## Residual diagnostics
+
+```{r}
+#| label: tbl-egarch21-selected-diagnostics
+#| tbl-cap: "Selected EGARCH(2,1): standardised-residual and ARCH-LM diagnostics"
+
+selected_order_diag <- model_diagnostics(
+  egarch21_fit, "EGARCH(2,1)", "Student-t"
+)
+selected_order_diag_table <- bind_rows(
+  selected_order_diag$lb %>%
+    transmute(Test = ifelse(Series == "Standardised", "Ljung–Box: z",
+                            "Ljung–Box: z²"),
+              Lag, Statistic = Q_Statistic, DF, P_Value),
+  selected_order_diag$arch %>%
+    transmute(Test = "ARCH-LM", Lag,
+              Statistic = LM_Statistic, DF, P_Value)
+) %>%
+  mutate(Decision = ifelse(P_Value < 0.05, "Reject", "Do not reject"))
+
+stopifnot(nrow(selected_order_diag_table) == 12,
+          all(is.finite(selected_order_diag_table$P_Value)),
+          all(selected_order_diag_table$P_Value > 0.05))
+
+write.csv(
+  selected_order_diag_table,
+  file.path(tables_dir, "04_egarch21_selected_diagnostics.csv"),
+  row.names = FALSE
+)
+
+kable(
+  selected_order_diag_table %>% mutate(P_Value = format_p(P_Value)),
+  digits = 4, row.names = FALSE
+)
+```
+
+All 12 p-values exceed 0.05. The smallest is **`r round(min(selected_order_diag_table$P_Value), 4)`**. The tests find no remaining linear or squared-residual dependence at the examined lags.
+
+```{r}
+#| label: save-order-models
+
+saveRDS(egarch21_fit, file.path(models_dir, "04_selected_egarch21_student_fit.rds"))
+saveRDS(egarch_order_fits[["EGARCH(3,1)"]],
+        file.path(models_dir, "04_egarch31_student_fit.rds"))
+```
+
+## Volatility through time
+
+```{r}
+#| label: fig-egarch-order-selected-volatility
+#| fig-cap: "Selected zero-mean EGARCH(2,1) conditional volatility and absolute FTSE 100 returns"
+
+make_volatility_plot <- function(fit, model_label) {
+  estimated_sd <- as.numeric(rugarch::sigma(fit))
+  stopifnot(length(estimated_sd) == length(r_train),
+            all(is.finite(estimated_sd)), all(estimated_sd > 0))
+
+  volatility_data <- data.frame(
+    Date = as.Date(ftse_train$date),
+    Absolute_Return = abs(as.numeric(r_train)),
+    Conditional_SD = estimated_sd
+  )
+
+  ggplot(volatility_data, aes(x = Date)) +
+    geom_line(aes(y = Absolute_Return, colour = "Absolute return"),
+              linewidth = 0.3, alpha = 0.4) +
+    geom_line(aes(y = Conditional_SD, colour = "EGARCH conditional volatility"),
+              linewidth = 0.65) +
+    scale_colour_manual(
+      values = c("Absolute return" = "grey60",
+                 "EGARCH conditional volatility" = "#2166AC"),
+      name = NULL
+    ) +
+    labs(
+      title = "FTSE 100 conditional volatility",
+      subtitle = paste("Zero-mean", model_label,
+                       "with Student-t innovations"),
+      x = "Date", y = "Daily return / volatility (%)"
+    ) +
+    theme_minimal(base_size = 12) +
+    theme(legend.position = "bottom", panel.grid.minor = element_blank(),
+          plot.title = element_text(face = "bold", colour = "#16365C"))
+}
+
+# Export the lower-order EGARCH(1,1) benchmark figure.
+benchmark_plot <- make_volatility_plot(zero_mean_fit, "EGARCH(1,1)")
+ggsave(
+  file.path(figures_dir, "04_final_conditional_volatility.pdf"),
+  plot = benchmark_plot, width = 11, height = 5
+)
+
+# Export the selected EGARCH(2,1) figure separately.
+selected_volatility_plot <- make_volatility_plot(egarch21_fit, "EGARCH(2,1)")
+print(selected_volatility_plot)
+ggsave(
+  file.path(figures_dir, "04_egarch21_conditional_volatility.pdf"),
+  plot = selected_volatility_plot, width = 11, height = 5
+)
+```
+
+Large volatility estimates cluster around the 2008–09 financial crisis and early 2020. The grey series shows observed absolute returns. The blue line is a conditional standard deviation estimated from information available before each return, using parameters fitted over the estimation period.
+
+# Exploratory forecast comparison
+
+The model choice above uses estimation data. We now compare three orders on the same evaluation dates. This period has already been inspected, so the exercise offers descriptive evidence about the value of extra lags.
+
+Parameters stay fixed. Observed returns update the volatility state for subsequent forecasts. Squared returns proxy for latent variance. We report MAE, MSE, RMSE and QLIKE, using $\log h_t+R_t^2/h_t$ for the last measure. Lower values are better.
+
+```{r}
+#| label: egarch-order-forecast-comparison
+
+# Models retained for exploratory forecast comparison.
+forecast_candidates <- c(
+  "EGARCH(1,1)",
+  "EGARCH(2,1)",
+  "EGARCH(3,1)"
+)
+
+# Freeze the estimation parameters.
+forecast_specs <- lapply(forecast_candidates, function(name) {
+
+  fit <- egarch_order_fits[[name]]
+
+  spec <- rugarch::getspec(fit)
+  setfixed(spec) <- as.list(coef(fit))
+
+  spec
+})
+
+names(forecast_specs) <- forecast_candidates
+
+# Cache the aligned one-step forecasts for both loss tables and paired tests.
+egarch_forecast_cache <- new.env(parent = emptyenv())
+
+# Sequential one-step-ahead forecasts.
+forecast_results <- lapply(
+  forecast_candidates,
+  function(name) {
+
+    spec <- forecast_specs[[name]]
+
+    filtered <- rugarch::ugarchfilter(
+      spec = spec,
+      data = c(as.numeric(r_train), as.numeric(r_test)),
+      n.old = length(r_train),
+      rec.init = "all"
+    )
+
+    sigma <- tail(
+      as.numeric(rugarch::sigma(filtered)),
+      length(r_test)
+    )
+
+    h <- sigma^2
+
+    stopifnot(
+      length(h) == length(r_test),
+      all(is.finite(h)),
+      all(h > 0)
+    )
+
+    # Verify the first ten forecasts do not depend
+    # on later evaluation observations.
+    prefix <- rugarch::ugarchfilter(
+      spec = spec,
+      data = c(as.numeric(r_train), head(as.numeric(r_test), 10)),
+      n.old = length(r_train),
+      rec.init = "all"
+    )
+
+    prefix_h <- tail(
+      as.numeric(rugarch::sigma(prefix))^2,
+      10
+    )
+
+    stopifnot(isTRUE(all.equal(
+      head(h, 10),
+      prefix_h,
+      tolerance = 1e-7
+    )))
+
+    # Squared returns are a noisy variance proxy.
+    rv <- as.numeric(r_test)^2
+    error <- rv - h
+
+    # Cache aligned forecasts so later HAC tests use precisely these values.
+    assign(name, h, envir = egarch_forecast_cache)
+
+    data.frame(
+      Model = name,
+      MAE = mean(abs(error)),
+      MSE = mean(error^2),
+      RMSE = sqrt(mean(error^2)),
+      QLIKE = mean(log(h) + rv / h)
+    )
+  }
+)
+
+egarch_forecast_accuracy <- dplyr::bind_rows(
+  forecast_results
+)
+
+# Percentage reduction in variance MSE
+# relative to the benchmark EGARCH(1,1).
+baseline_mse <- egarch_forecast_accuracy$MSE[
+  egarch_forecast_accuracy$Model == "EGARCH(1,1)"
+]
+
+egarch_forecast_accuracy <- egarch_forecast_accuracy %>%
+  dplyr::mutate(
+    MSE_Gain_vs_11 = 100 * (
+      1 - MSE / baseline_mse
+    )
+  )
+
+write.csv(
+  egarch_forecast_accuracy,
+  file.path(tables_dir, "04_egarch_order_exploratory_forecast_accuracy.csv"),
+  row.names = FALSE
+)
+
+knitr::kable(
+  egarch_forecast_accuracy,
+  digits = 6,
+  row.names = FALSE
+)
+```
+
+EGARCH(3,1) records the lowest MAE and MSE of the three orders. EGARCH(1,1) has the lowest QLIKE. The MSE reduction from adding the second shock lag is **`r sprintf("%.2f", egarch_forecast_accuracy$MSE_Gain_vs_11[2])`%**.
+
+## Is the improvement distinguishable from sampling variation?
+
+Daily loss differences are EGARCH(2,1) minus EGARCH(1,1). Negative differences favour the second shock lag. We use two-sided tests with a Bartlett-weighted heteroskedasticity and autocorrelation consistent variance estimate through lag five. A Bonferroni adjustment covers the three loss comparisons.
+
+```{r}
+#| label: egarch-order-predictive-tests
+
+get_variance_forecast <- function(model_name) {
+  stopifnot(exists(model_name, envir = egarch_forecast_cache, inherits = FALSE))
+  get(model_name, envir = egarch_forecast_cache, inherits = FALSE)
+}
+
+rv <- as.numeric(r_test)^2
+
+forecast_losses <- function(h) {
+  data.frame(
+    MAE = abs(rv - h),
+    MSE = (rv - h)^2,
+    QLIKE = log(h) + rv / h
+  )
+}
+
+loss_11 <- forecast_losses(
+  get_variance_forecast("EGARCH(1,1)")
+)
+
+loss_21 <- forecast_losses(
+  get_variance_forecast("EGARCH(2,1)")
+)
+
+hac_test <- function(d, lag = 5) {
+  n <- length(d)
+  avg <- mean(d)
+  u <- d - avg
+
+  long_run_var <- sum(u^2) / n
+
+  for (k in seq_len(lag)) {
+    covariance <- sum(
+      u[(k + 1):n] * u[1:(n - k)]
+    ) / n
+
+    long_run_var <- long_run_var +
+      2 * (1 - k / (lag + 1)) * covariance
+  }
+
+  stopifnot(is.finite(long_run_var), long_run_var > 0)
+  se <- sqrt(long_run_var / n)
+  statistic <- avg / se
+
+  c(
+    Mean_Difference = avg,
+    HAC_Statistic = statistic,
+    P_Value = 2 * pnorm(-abs(statistic))
+  )
+}
+
+predictive_tests <- dplyr::bind_rows(
+  lapply(names(loss_11), function(metric) {
+
+    d <- loss_21[[metric]] - loss_11[[metric]]
+    result <- hac_test(d)
+
+    data.frame(
+      Loss = metric,
+      Mean_Difference = result["Mean_Difference"],
+      HAC_Statistic = result["HAC_Statistic"],
+      P_Value = result["P_Value"]
+    )
+  })
+) %>%
+  dplyr::mutate(
+    Significant_5pct = P_Value < 0.05,
+    Significant_Bonferroni = P_Value < 0.05 / 3
+  )
+
+write.csv(
+  predictive_tests,
+  file.path(tables_dir, "04_egarch_order_exploratory_hac_comparison.csv"),
+  row.names = FALSE
+)
+
+knitr::kable(
+  predictive_tests,
+  digits = 6,
+  row.names = FALSE
+)
+```
+
+None of the three tests rejects equal expected loss at 5%. This leaves uncertainty about the size of any forecast benefit. It does not establish equivalence.
+
+# What carries forward
+
+**EGARCH(2,1)** is the estimation-sample choice. **EGARCH(1,1)** provides a simpler benchmark and **EGARCH(3,1)** tests sensitivity to an extra shock lag. Notebook 05 compares forecasts with constant variance and alternative volatility models, and evaluates return forecasts separately.

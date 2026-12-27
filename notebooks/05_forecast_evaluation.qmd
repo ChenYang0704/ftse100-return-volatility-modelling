@@ -1,0 +1,531 @@
+---
+title: "05 - Forecast Evaluation"
+subtitle: "FTSE 100 Return and Volatility Modelling"
+author: "Koh Chen Yang"
+format:
+  html:
+    theme: cosmo
+    html-math-method: mathml
+    toc: true
+    toc-title: "Contents"
+    toc-location: left
+    toc-depth: 2
+    number-sections: true
+    code-fold: true
+    code-summary: "Show R code"
+    code-tools: true
+    embed-resources: true
+  pdf:
+    documentclass: article
+    toc: true
+    toc-depth: 2
+    number-sections: true
+    geometry: margin=1in
+    fontsize: 11pt
+    colorlinks: true
+execute:
+  echo: true
+  warning: true
+  message: false
+fig-width: 10
+fig-height: 5
+fig-align: center
+editor: source
+---
+
+# How much does modelling volatility improve forecasts?
+
+Notebook 04 selected zero-mean EGARCH(2,1) with standardised Student-t innovations using the estimation sample. We evaluate two decisions separately. Does a dynamic mean improve the next day's return forecast? How much does a time-varying variance improve on a constant estimate, and what does a second shock lag add?
+
+The forecast dates follow the estimation period. Notebook 04 already examined these dates when comparing EGARCH orders, so the rankings and statistical tests are exploratory.
+
+## Data and forecast origins
+
+```{r}
+#| label: setup
+#| message: false
+#| warning: false
+
+library(here)
+library(dplyr)
+library(ggplot2)
+library(knitr)
+library(rugarch)
+
+here::i_am("notebooks/05_forecast_evaluation.qmd")
+set.seed(6811)
+tables_dir <- here("outputs", "tables")
+models_dir <- here("outputs", "models")
+figures_dir <- here("outputs", "figures")
+dir.create(figures_dir, recursive = TRUE, showWarnings = FALSE)
+
+save_table <- function(tab, name) {
+  write.csv(tab, file.path(tables_dir, paste0("05_", name, ".csv")),
+            row.names = FALSE)
+}
+read_fit <- function(file) readRDS(file.path(models_dir, file))
+split_data <- readRDS(here("data", "processed", "ftse_sample_split.rds"))
+train <- split_data$estimation
+test <- split_data$evaluation
+r_train <- train$log_return
+r_test <- test$log_return
+n <- length(r_test)
+dates <- as.Date(test$date)
+actual <- r_test^2
+
+stopifnot(all(diff(c(train$date, dates)) > 0),
+          identical(max(train$date), split_data$cutoff_date),
+          all(is.finite(c(r_train, r_test))), n > 10L)
+```
+
+We estimate coefficients on **`r format(length(r_train), big.mark = ",")` returns** through `r format(max(train$date), "%d %B %Y")`. Each model produces **`r format(n, big.mark = ",")` one-step forecasts** from `r format(min(dates), "%d %B %Y")` to `r format(max(dates), "%d %B %Y")`.
+
+The forecast for date $t$ uses information through $t-1$. After observing $R_t$, the filter updates the state for the next forecast. Coefficients stay fixed throughout.
+
+## Models and benchmarks
+
+We use the eligible GJR-GARCH mean equations from Notebook 04 to compare return forecasts. For variance forecasts we fix the mean at zero across models, so differences in the estimated mean cannot drive the variance ranking.
+
+```{r}
+#| label: import-models
+
+gjr <- read_fit("04_joint_arma_gjr_student_fits.rds")
+mean_fits <- list(
+  GJR_Constant_Mean = gjr[["ARMA(0,0)"]],
+  ARMA23_GJR = gjr[["ARMA(2,3)"]],
+  ARMA32_GJR = gjr[["ARMA(3,2)"]]
+)
+variance_fits <- list(
+  EGARCH21 = read_fit("04_selected_egarch21_student_fit.rds"),
+  EGARCH11 = read_fit("04_selected_egarch_student_fit.rds"),
+  EGARCH31 = read_fit("04_egarch31_student_fit.rds"),
+  GJR = gjr[["Zero mean"]]
+)
+
+# Fit the symmetric benchmark once on the estimation period.
+sgarch_zero_spec <- rugarch::ugarchspec(
+  variance.model = list(model = "sGARCH", garchOrder = c(1, 1)),
+  mean.model = list(armaOrder = c(0, 0), include.mean = FALSE),
+  distribution.model = "std"
+)
+
+sgarch_zero_fit <- rugarch::ugarchfit(
+  spec = sgarch_zero_spec,
+  data = r_train,
+  solver = "hybrid"
+)
+
+variance_fits$sGARCH <- sgarch_zero_fit
+all_fits <- c(mean_fits, variance_fits)
+valid_fit <- function(fit) {
+  methods::is(fit, "uGARCHfit") &&
+    rugarch::convergence(fit) == 0 &&
+    all(is.finite(coef(fit))) &&
+    fit@model$modeldesc$distribution == "std" &&
+    isTRUE(all.equal(as.numeric(fit@model$modeldata$data),
+                     r_train, tolerance = 1e-10))
+}
+stopifnot(all(vapply(all_fits, valid_fit, logical(1))))
+for (fit in variance_fits) {
+  stopifnot(!any(grepl("^(mu$|ar[0-9]|ma[0-9])", names(coef(fit)))))
+}
+for (i in 1:3) {
+  fit <- variance_fits[[paste0("EGARCH", i, "1")]]
+  stopifnot(fit@model$modeldesc$vmodel == "eGARCH",
+            sum(grepl("^alpha", names(coef(fit)))) == i,
+            sum(grepl("^beta", names(coef(fit)))) == 1L)
+}
+saveRDS(sgarch_zero_fit,
+        file.path(models_dir, "05_sgarch_zero_mean_student_fit.rds"))
+```
+
+The symmetric GARCH(1,1) benchmark uses the same Student-t distribution as the asymmetric fits. We check its standardised residuals at the same four orders as in Notebook 04.
+
+```{r}
+#| label: tbl-sgarch-diagnostics
+#| tbl-cap: "Residual test p-values for the zero-mean symmetric GARCH benchmark"
+
+z_sgarch <- as.numeric(residuals(sgarch_zero_fit, standardize = TRUE))
+# Engle ARCH-LM statistic based on squared standardised residuals.
+arch_lm_p <- function(z, m) {
+  lagged <- embed(z^2, m + 1L)
+  y <- lagged[, 1]
+  x <- cbind(Intercept = 1, lagged[, -1, drop = FALSE])
+  aux <- stats::lm.fit(x = x, y = y)
+  r_sq <- 1 - sum(aux$residuals^2) / sum((y - mean(y))^2)
+  stats::pchisq(nrow(lagged) * r_sq, df = m, lower.tail = FALSE)
+}
+
+vol_diag_lags <- c(5L, 10L, 20L, 30L)
+sgarch_diagnostics <- data.frame(
+  Lag = vol_diag_lags,
+  LB_z_p = vapply(vol_diag_lags, function(m) {
+    stats::Box.test(z_sgarch, lag = m, type = "Ljung-Box")$p.value
+  }, numeric(1)),
+  LB_z2_p = vapply(vol_diag_lags, function(m) {
+    stats::Box.test(z_sgarch^2, lag = m, type = "Ljung-Box")$p.value
+  }, numeric(1)),
+  ARCH_LM_p = vapply(vol_diag_lags, function(m) {
+    arch_lm_p(z_sgarch, m)
+  }, numeric(1))
+)
+
+sgarch_diagnostics$Pass_All <- apply(
+  sgarch_diagnostics[, c("LB_z_p", "LB_z2_p", "ARCH_LM_p")],
+  1,
+  function(p) all(is.finite(p) & p > 0.05)
+)
+save_table(sgarch_diagnostics, "sgarch_benchmark_diagnostics")
+kable(sgarch_diagnostics, digits = 4,
+      col.names = c("Lag", "LB on z", "LB on squared z", "ARCH-LM", "All pass"))
+```
+
+## Checking forecast timing
+
+We compare the first filtered prediction with a direct one-step forecast from each fitted model. We also change the observed return at three forecast dates and discard all subsequent returns. The predictions through each changed date must stay the same.
+
+```{r}
+#| label: fixed-parameter-forecasts
+
+predict_path <- function(fit) {
+  spec <- getspec(fit)
+  setfixed(spec) <- as.list(coef(fit))
+
+  filter_to <- function(y) {
+    flt <- ugarchfilter(spec, data = c(r_train, y),
+                        n.old = length(r_train), rec.init = "all")
+    tail(cbind(mu = as.numeric(fitted(flt)),
+               sd = as.numeric(sigma(flt))), length(y))
+  }
+  path <- filter_to(r_test)
+  first <- ugarchforecast(fit, n.ahead = 1)
+  direct <- c(as.numeric(fitted(first)), as.numeric(sigma(first)))
+  stopifnot(nrow(path) == n, all(is.finite(path)), all(path[, "sd"] > 0),
+            max(abs(path[1, ] - direct)) < 1e-6)
+  for (j in c(10L, floor(n / 2), n)) {
+    partial <- head(r_test, j)
+    partial[j] <- partial[j] + 1
+    stopifnot(max(abs(filter_to(partial) - path[seq_len(j), ])) < 1e-8)
+  }
+  path
+}
+paths <- lapply(all_fits, predict_path)
+```
+
+# Return forecasts
+
+A zero forecast and the estimation-period sample mean provide two simple benchmarks. The estimated GJR constant is also fixed, but its likelihood accounts for changing volatility. The two ARMA models update their predicted means daily.
+
+```{r}
+#| label: tbl-mean-accuracy
+#| tbl-cap: "Return errors in percentage points. Positive RMSE gains favour the model over zero."
+
+mu <- data.frame(Zero_Return = rep(0, n), Historical_Mean = mean(r_train))
+for (key in names(mean_fits)) mu[[key]] <- paths[[key]][, "mu"]
+save_table(data.frame(Date = dates, Actual_Return = r_test, mu),
+           "conditional_mean_forecasts")
+
+mean_labels <- c("Zero return", "Historical mean", "Constant-mean GJR",
+                 "ARMA(2,3) with GJR", "ARMA(3,2) with GJR")
+mean_scores <- data.frame(
+  Model = mean_labels,
+  MAE = unname(vapply(mu, function(x) mean(abs(r_test - x)), numeric(1))),
+  RMSE = unname(vapply(mu, function(x) sqrt(mean((r_test - x)^2)), numeric(1)))
+) %>%
+  mutate(RMSE_Improvement_vs_Zero_Pct = 100 * (1 - RMSE / RMSE[1])) %>%
+  arrange(RMSE)
+save_table(mean_scores, "conditional_mean_accuracy")
+kable(mean_scores, digits = c(0, 6, 6, 3),
+      col.names = c("Return forecast", "MAE", "RMSE", "RMSE gain (%)"))
+```
+
+**`r mean_scores$Model[1]`** has the lowest RMSE. Its improvement over zero is only **`r sprintf("%.3f", mean_scores$RMSE_Improvement_vs_Zero_Pct[1])`%**. The lowest MAE belongs to **`r mean_scores$Model[which.min(mean_scores$MAE)]`**. Neither dynamic mean beats zero on RMSE. These results give little practical reason to complicate the mean when the objective is daily risk forecasting.
+
+# Variance forecasts
+
+## Forecast paths
+
+Under a zero conditional mean, $E(R_t^2\mid\mathcal F_{t-1})=h_t$. The realised square is still a noisy proxy for latent variance. The constant benchmark uses the estimation-period average squared return, $T^{-1}\sum_{t=1}^{T}R_t^2$.
+
+```{r}
+#| label: fig-forecast
+#| fig-cap: "One-step volatility forecasts and absolute returns on the same percentage scale."
+
+h <- lapply(paths[names(variance_fits)], function(x) x[, "sd"]^2)
+h$Constant <- rep(mean(r_train^2), n)
+stopifnot(all(is.finite(unlist(h))), all(unlist(h) > 0))
+
+forecasts <- data.frame(Date = dates, Actual_Return = r_test,
+                        Squared_Return = actual, Absolute_Return = abs(r_test))
+for (key in names(h)) {
+  forecasts[[paste0(key, "_Var")]] <- h[[key]]
+  forecasts[[paste0(key, "_SD")]] <- sqrt(h[[key]])
+}
+save_table(forecasts, "conditional_variance_forecasts")
+
+show_chart <- function(plot, file, height = 5) {
+  plot <- plot + theme_minimal(base_size = 12) +
+    theme(panel.grid.minor = element_blank(), legend.position = "bottom",
+          plot.title = element_text(face = "bold", colour = "#16365C"),
+          strip.text = element_text(face = "bold", hjust = 0))
+  ggsave(file.path(figures_dir, paste0("05_", file, ".pdf")),
+         plot, width = 10, height = height)
+  print(plot)
+}
+
+p <- ggplot(forecasts, aes(Date)) +
+  geom_line(aes(y = Absolute_Return, colour = "Absolute return"), linewidth = 0.35) +
+  geom_line(aes(y = Constant_SD, colour = "Constant"), linetype = "dashed") +
+  geom_line(aes(y = EGARCH21_SD, colour = "EGARCH(2,1)"), linewidth = 0.7) +
+  scale_colour_manual(NULL, values = c("Absolute return" = "#B8C2CF",
+                      "Constant" = "#B3424C", "EGARCH(2,1)" = "#16365C")) +
+  scale_x_date(breaks = seq(as.Date("2022-10-01"), max(dates), by = "6 months"),
+               date_labels = "%b %Y") +
+  labs(title = "Daily volatility forecasts and realised moves",
+       x = NULL, y = "Percentage points")
+show_chart(p, "volatility_forecasts")
+```
+
+The average squared return fell from **`r round(mean(r_train^2), 3)`** during estimation to **`r round(mean(actual), 3)`** during evaluation. The constant forecast therefore exceeds the average squared return in this period. A time-varying model can adapt to quieter conditions as well as to sudden increases in volatility.
+
+## Forecast losses
+
+MAE measures typical absolute error. MSE gives greater weight to large misses, and RMSE expresses the result in variance units. QLIKE uses $\log(\hat h_t)+R_t^2/\hat h_t$, which penalises a very low forecast heavily when the realised move is large. Lower values are better for all four measures.
+
+```{r}
+#| label: tbl-variance-accuracy
+#| tbl-cap: "Forecast accuracy on common dates, sorted by variance MSE"
+
+labels <- c(EGARCH21 = "EGARCH(2,1)", EGARCH11 = "EGARCH(1,1)",
+            EGARCH31 = "EGARCH(3,1)", GJR = "GJR-GARCH(1,1)",
+            sGARCH = "GARCH(1,1)", Constant = "Constant variance")
+loss <- lapply(h, function(v) {
+  data.frame(MAE = abs(actual - v), MSE = (actual - v)^2,
+             QLIKE = log(v) + actual / v)
+})
+scores <- bind_rows(lapply(names(loss), function(key) {
+  x <- loss[[key]]
+  data.frame(Model = unname(labels[key]), MAE = mean(x$MAE),
+             MSE = mean(x$MSE), RMSE = sqrt(mean(x$MSE)), QLIKE = mean(x$QLIKE))
+})) %>% arrange(MSE)
+save_table(scores, "volatility_forecast_accuracy")
+kable(scores, digits = 6, row.names = FALSE)
+```
+
+**`r scores$Model[1]`** has the lowest MAE and MSE. **`r scores$Model[which.min(scores$QLIKE)]`** leads on QLIKE. The model with the smallest squared errors can differ from the model that best avoids costly underestimation relative to forecast variance.
+
+```{r}
+#| label: tbl-benchmark
+#| tbl-cap: "Gains over constant variance. Relative RMSE below one indicates improvement."
+
+base_mse <- mean(loss$Constant$MSE)
+gains <- scores %>% transmute(
+  Model, MSE_Improvement_Pct = 100 * (1 - MSE / base_mse),
+  Relative_RMSE = RMSE / sqrt(base_mse),
+  QLIKE_Gain = mean(loss$Constant$QLIKE) - QLIKE
+)
+save_table(gains, "volatility_benchmark_comparison")
+gain <- function(a, b) 100 * (1 - mean(loss[[a]]$MSE) / mean(loss[[b]]$MSE))
+kable(gains, digits = c(0, 2, 4, 4),
+      col.names = c("Model", "MSE gain (%)", "Relative RMSE", "QLIKE gain"))
+```
+
+The estimation-sample choice, EGARCH(2,1), reduces MSE by **`r sprintf("%.2f", gain("EGARCH21", "Constant"))`%** relative to constant variance. Its gain over EGARCH(1,1) is **`r sprintf("%.2f", gain("EGARCH21", "EGARCH11"))`%**. Adding a third shock lag reduces MSE by a further **`r sprintf("%.2f", gain("EGARCH31", "EGARCH21"))`%** relative to EGARCH(2,1).
+
+## When do the gains occur?
+
+```{r}
+#| label: fig-cumulative-gains
+#| fig-height: 6
+#| fig-cap: "Rising lines favour EGARCH(2,1). Each panel uses its own vertical scale."
+
+cumulative <- bind_rows(lapply(c("Constant", "EGARCH11"), function(key) {
+  data.frame(Date = dates, Benchmark = paste("Against", labels[[key]]),
+             Gain = cumsum(loss[[key]]$MSE - loss$EGARCH21$MSE))
+}))
+p_gain <- ggplot(cumulative, aes(Date, Gain)) +
+  geom_hline(yintercept = 0, linetype = "dashed", colour = "grey50") +
+  geom_line(colour = "#16365C", linewidth = 0.75) +
+  facet_wrap(~ Benchmark, ncol = 1, scales = "free_y") +
+  scale_x_date(breaks = seq(as.Date("2022-10-01"), max(dates), by = "6 months"),
+               date_labels = "%b %Y") +
+  labs(title = "Cumulative reduction in squared forecast error",
+       x = NULL, y = "Cumulative loss difference")
+show_chart(p_gain, "cumulative_loss_difference", 6)
+```
+
+The upper panel shows gains accumulating over much of the evaluation period. In the lower panel, the comparison with EGARCH(1,1) changes sharply in April 2025. To measure the influence of individual dates, we recompute the average loss difference after omitting each date in turn. We leave the forecasts and the underlying return history intact.
+
+```{r}
+#| label: tbl-influence
+#| tbl-cap: "Sensitivity of the EGARCH(2,1) MSE advantage to individual evaluation dates. Positive values favour EGARCH(2,1)."
+
+influence <- bind_rows(lapply(c("Constant", "EGARCH11"), function(key) {
+  d <- loss[[key]]$MSE - loss$EGARCH21$MSE
+  leave_one_out <- (sum(d) - d) / (n - 1L)
+  data.frame(Benchmark = labels[[key]], Days_Won = sum(d > 0),
+             MSE_Difference = mean(d), Minimum = min(leave_one_out),
+             Maximum = max(leave_one_out), Largest_Gain_Date = dates[which.max(d)])
+}))
+save_table(influence, "loss_sensitivity")
+kable(influence, digits = 5, row.names = FALSE,
+      col.names = c("Benchmark", "Days won", "Full gain", "Min. gain",
+                    "Max. gain", "Largest daily gain"))
+```
+
+EGARCH(2,1) beats constant variance on **`r influence$Days_Won[1]` of `r n` days**, and its MSE advantage survives every single-date omission. Against EGARCH(1,1), it wins on **`r influence$Days_Won[2]` days**. Omitting the loss on **`r format(influence$Largest_Gain_Date[2], "%d %B %Y")`** alone reverses the MSE ranking between those two models. We retain all dates in the main results. This sensitivity check illustrates how much a large move can matter under squared loss.
+
+# Uncertainty in the rankings
+
+For each comparison, we subtract the second model's daily loss from the first model's. A negative average favours the first model. We test whether the mean difference is zero using a two-sided normal approximation and a Bartlett-weighted Newey–West variance estimate with five lags. The bandwidth allows short-run dependence in daily losses.
+
+We compare EGARCH(2,1) with each of the five alternatives. We also compare EGARCH(1,1) with GJR-GARCH(1,1) to isolate the effect of the variance equation at a common lag order. Three loss measures give 18 exploratory tests. We apply a Bonferroni correction across all 18. RMSE gives the same ranking as MSE, so it receives no separate test.
+
+```{r}
+#| label: tbl-loss-tests
+#| tbl-cap: "Nominal two-sided p-values by loss measure. The last column gives the smallest adjusted p-value in each row."
+
+dm_hac_test <- function(d, hac_lags = 5L) {
+
+  d <- as.numeric(d)
+  n <- length(d)
+
+  stopifnot(
+    n > hac_lags + 1L,
+    all(is.finite(d)),
+    hac_lags >= 0
+  )
+
+  mean_d <- mean(d)
+  u <- d - mean_d
+
+  # Lag-zero autocovariance
+  gamma0 <- mean(u^2)
+
+  # HAC long-run variance with Bartlett weights
+  long_run_variance <- gamma0
+
+  if (hac_lags > 0L) {
+    for (k in seq_len(hac_lags)) {
+      gamma_k <- sum(
+        u[(k + 1L):n] * u[1L:(n - k)]
+      ) / n
+
+      weight <- 1 - k / (hac_lags + 1)
+
+      long_run_variance <-
+        long_run_variance + 2 * weight * gamma_k
+    }
+  }
+
+  stopifnot(
+    is.finite(long_run_variance),
+    long_run_variance > 0
+  )
+
+  se_mean <- sqrt(long_run_variance / n)
+
+  dm_stat <- mean_d / se_mean
+  p_value <- 2 * stats::pnorm(-abs(dm_stat))
+
+  c(
+    Mean_Difference = mean_d,
+    HAC_SE = se_mean,
+    DM_Statistic = dm_stat,
+    P_Value = p_value
+  )
+}
+
+pairs_to_test <- c(lapply(setdiff(names(loss), "EGARCH21"),
+                          function(key) c("EGARCH21", key)),
+                   list(c("EGARCH11", "GJR")))
+tests <- bind_rows(lapply(pairs_to_test, function(pair) {
+  bind_rows(lapply(names(loss[[1]]), function(metric) {
+    d <- loss[[pair[1]]][[metric]] - loss[[pair[2]]][[metric]]
+    result <- dm_hac_test(d)
+    data.frame(Comparison = paste(labels[pair], collapse = " vs "),
+               Loss = metric, Mean_Difference = unname(result["Mean_Difference"]),
+               HAC_SE = unname(result["HAC_SE"]),
+               HAC_Statistic = unname(result["DM_Statistic"]),
+               P_Value = unname(result["P_Value"]))
+  }))
+})) %>% mutate(Adjusted_P = p.adjust(P_Value, method = "bonferroni"),
+               Significant_5pct = P_Value < 0.05,
+               Significant_Adjusted = Adjusted_P < 0.05)
+stopifnot(nrow(tests) == 18L, all(is.finite(tests$P_Value)))
+
+report_tests <- tests %>% group_by(Comparison) %>%
+  summarise(MAE = P_Value[Loss == "MAE"], MSE = P_Value[Loss == "MSE"],
+            QLIKE = P_Value[Loss == "QLIKE"], Min_Adjusted = min(Adjusted_P),
+            .groups = "drop") %>%
+  mutate(across(where(is.numeric), ~ format.pval(.x, digits = 3, eps = 0.0001)))
+kable(report_tests, col.names = c("Comparison", "MAE", "MSE", "QLIKE", "Min. adjusted"))
+```
+
+```{r}
+#| label: cross-check
+#| code-summary: "Verify the common forecasts and paired tests against Notebook 04"
+
+prior <- read.csv(file.path(tables_dir,
+                            "04_egarch_order_exploratory_forecast_accuracy.csv"))
+fields <- c("MAE", "MSE", "RMSE", "QLIKE")
+stopifnot(nrow(prior) == 3L, setequal(prior$Model, labels[1:3]))
+current <- scores[match(prior$Model, scores$Model), fields]
+stopifnot(max(abs(as.matrix(current) - as.matrix(prior[, fields]))) < 1e-8)
+
+check_21_11 <- filter(tests, Comparison == "EGARCH(2,1) vs EGARCH(1,1)")
+verify_hac <- function(current, path) {
+  if (!file.exists(path)) {
+    stop("Missing HAC table. Run Notebook 04 through its final section.")
+  }
+  previous <- read.csv(path, stringsAsFactors = FALSE)
+  metrics <- c("MAE", "MSE", "QLIKE")
+  fields <- c("Mean_Difference", "HAC_Statistic", "P_Value")
+
+  align <- function(tab) {
+    if (!all(c("Loss", fields) %in% names(tab)) ||
+        nrow(tab) != 3L || !setequal(tab$Loss, metrics)) {
+      stop("Expected one row each for MAE, MSE and QLIKE.")
+    }
+    tab <- tab[match(metrics, tab$Loss), fields, drop = FALSE]
+    if (!all(vapply(tab, is.numeric, logical(1))) ||
+        any(!is.finite(as.matrix(tab))) ||
+        any(tab$P_Value < 0 | tab$P_Value > 1)) {
+      stop("Invalid forecast test statistics.")
+    }
+    as.matrix(tab)
+  }
+
+  a <- align(current)
+  b <- align(previous)
+  bad <- abs(a - b) > 1e-10 + 1e-7 * abs(b)
+  if (any(bad)) {
+    ij <- which(bad, arr.ind = TRUE)[1, ]
+    i <- ij[1]
+    j <- ij[2]
+    stop(sprintf(paste("Mismatch for %s, %s: 04 = %.10g, 05 = %.10g.",
+                       "Check the split and re-run 04 before 05."),
+                 metrics[i], fields[j], b[i,j], a[i,j]))
+  }
+  invisible(TRUE)
+}
+
+verify_hac(check_21_11, file.path(
+  tables_dir, "04_egarch_order_exploratory_hac_comparison.csv"
+))
+save_table(tests, "expanded_volatility_hac_comparison")
+```
+
+The MSE comparison of EGARCH(2,1) with EGARCH(1,1) gives $p=`r round(check_21_11$P_Value[check_21_11$Loss=="MSE"], 3)`$. The small observed gain does not establish that the second shock lag improves future forecasts. Across the full set, **`r sum(tests$Significant_Adjusted)` of `r nrow(tests)` tests** reject equal expected loss after adjustment.
+
+All three adjusted rejections favour EGARCH(2,1) over constant variance. None of the comparisons between time-varying models remains significant after adjustment.
+
+The same dates informed earlier model comparisons. Adjustment addresses multiplicity within this table only. Nested specifications, extreme returns and uncertainty in higher moments also limit the normal approximation. Treat the p-values as exploratory.
+
+# Conclusions
+
+**Returns.** The best improvement over a zero forecast is less than 0.1% in RMSE. The extra ARMA terms offer little evidence of useful daily mean predictability in this evaluation period.
+
+**Variance.** The largest reduction in squared forecast error comes from allowing variance to change over time. EGARCH(2,1) remains the estimation-sample choice. The extra shock lag in EGARCH(3,1) yields a small reduction in observed MSE, while GJR-GARCH leads on QLIKE. The ranking depends on the loss function.
+
+**Scope.** These results concern one-step risk estimates based on daily closing prices. Squared returns are noisy, and the selected Student-t EGARCH model lacks a finite unconditional return variance under its theoretical specification. The sample gains offer no guarantee about long-horizon risk or performance in a different volatility regime.

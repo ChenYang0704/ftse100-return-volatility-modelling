@@ -1,0 +1,93 @@
+---
+title: "00 - Data Acquisition"
+subtitle: "FTSE 100 Return and Volatility Modelling"
+author: "Koh Chen Yang"
+format:
+  html:
+    theme: cosmo
+    toc: true
+    toc-title: "Contents"
+    toc-location: left
+    toc-depth: 2
+    number-sections: true
+    code-fold: true
+    code-summary: "Show R code"
+    code-tools: true
+    embed-resources: true
+  pdf:
+    documentclass: article
+    toc: true
+    toc-depth: 2
+    number-sections: true
+    geometry: margin=1in
+    fontsize: 11pt
+    colorlinks: true
+execute:
+  echo: true
+  warning: true
+  message: false
+fig-width: 10
+fig-height: 5
+fig-align: center
+editor: source
+---
+
+# Daily FTSE 100 closing levels
+
+We use the [FTSE 100 price index](https://finance.yahoo.com/quote/%5EFTSE/history/) (`^FTSE`) from Yahoo Finance, covering **3 January 2006 to 22 October 2026**. Returns calculated from these closing levels exclude reinvested dividends.
+
+```{r}
+#| label: download-ftse
+#| warning: false
+
+here::i_am("notebooks/00_data_acquisition.qmd")
+
+start_date <- as.Date("2006-01-03")
+end_date <- as.Date("2026-10-22")
+
+quotes <- quantmod::getSymbols(
+  "^FTSE", src = "yahoo", periodicity = "daily",
+  from = start_date, to = end_date + 1L,  # Exclusive upper bound
+  auto.assign = FALSE
+)
+
+daily <- data.frame(
+  date = as.Date(zoo::index(quotes)),
+  close = as.numeric(quantmod::Cl(quotes))
+)
+```
+
+# Prepare the price series
+
+We omit dates with missing closes and round the remaining levels to two decimal places. Notebook 01 measures returns between consecutive observed closes, so a return can span more than one trading day.
+
+```{r}
+#| label: prepare-prices
+
+daily <- subset(daily, date >= start_date & date <= end_date)
+missing_dates <- daily$date[is.na(daily$close)]
+prices <- data.frame(
+  date = daily$date[!is.na(daily$close)],
+  price = round(daily$close[!is.na(daily$close)], 2)
+)
+
+stopifnot(
+  nrow(prices) > 1L,
+  min(prices$date) == start_date,
+  max(prices$date) == end_date,
+  all(diff(prices$date) > 0),
+  all(is.finite(prices$price) & prices$price > 0)
+)
+```
+
+# Export
+
+```{r}
+#| label: export-prices
+
+path <- here::here("data", "raw", "ftse100_daily.csv")
+dir.create(dirname(path), recursive = TRUE, showWarnings = FALSE)
+write.csv(prices, path, row.names = FALSE)
+```
+
+The file `data/raw/ftse100_daily.csv` contains **`r format(nrow(prices), big.mark = ",")` daily closes** in two columns, `date` and `price`. The download contained **`r length(missing_dates)` missing closes**`r if (length(missing_dates)) paste(" on", paste(missing_dates, collapse = ", ")) else ""`.

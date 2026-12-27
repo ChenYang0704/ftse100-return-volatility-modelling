@@ -1,0 +1,334 @@
+---
+title: "01 - Exploratory Data Analysis"
+subtitle: "FTSE 100 Return and Volatility Modelling"
+author: "Koh Chen Yang"
+format:
+  html:
+    theme: cosmo
+    html-math-method: mathml
+    toc: true
+    toc-title: "Contents"
+    toc-location: left
+    toc-depth: 2
+    number-sections: true
+    code-fold: true
+    code-summary: "Show R code"
+    code-tools: true
+    embed-resources: true
+  pdf:
+    documentclass: article
+    toc: true
+    toc-depth: 2
+    number-sections: true
+    geometry: margin=1in
+    fontsize: 11pt
+    colorlinks: true
+execute:
+  echo: true
+  warning: true
+  message: false
+fig-width: 10
+fig-height: 5
+fig-align: center
+editor: source
+---
+
+# From prices to returns
+
+How much does yesterday's return tell us about today's return? Does it tell us more about the **size** of today's move? We explore both questions using FTSE 100 closes from 3 January 2006 to 22 October 2026.
+
+This notebook describes the full sample. Notebook 02 sets the chronological split for model estimation and forecast evaluation. The evaluation period is visible in the charts below.
+
+## Closing levels
+
+Notebook 00 downloads the FTSE 100 price index from Yahoo Finance. The series excludes reinvested dividends.
+
+```{r}
+#| label: setup
+#| message: false
+#| warning: false
+
+library(here)
+library(ggplot2)
+library(knitr)
+
+here::i_am("notebooks/01_eda.qmd")
+raw_path <- here("data", "raw", "ftse100_daily.csv")
+processed_dir <- here("data", "processed")
+figures_dir <- here("outputs", "figures")
+tables_dir <- here("outputs", "tables")
+
+for (path in c(processed_dir, figures_dir, tables_dir)) {
+  dir.create(path, recursive = TRUE, showWarnings = FALSE)
+}
+if (!file.exists(raw_path)) {
+  stop("Run Notebook 00 to create data/raw/ftse100_daily.csv.")
+}
+
+ftse <- read.csv(raw_path, colClasses = c("Date", "numeric"))
+stopifnot(
+  identical(names(ftse), c("date", "price")),
+  nrow(ftse) > 1L, !anyNA(ftse$date), all(diff(ftse$date) > 0),
+  min(ftse$date) == as.Date("2006-01-03"),
+  max(ftse$date) == as.Date("2026-10-22"),
+  all(is.finite(ftse$price) & ftse$price > 0),
+  !any(as.POSIXlt(ftse$date)$wday %in% c(0, 6))
+)
+```
+
+## Percentage log returns
+
+For consecutive observed closes $P_{t-1}$ and $P_t$, the log return in percentage units is
+
+$$
+R_t = 100\left(\ln P_t - \ln P_{t-1}\right).
+$$
+
+The first close has no preceding observation. Missing closes are never filled in, so a return across a gap can span more than one trading day.
+
+```{r}
+#| label: tbl-returns
+#| tbl-cap: "Closing levels and returns at the start and end of the sample"
+
+ftse$log_price <- log(ftse$price)
+ftse$log_return <- c(NA_real_, 100 * diff(ftse$log_price))
+ftse_returns <- ftse[-1L, ]
+r <- ftse_returns$log_return
+n <- length(r)
+stopifnot(all(is.finite(r)), n == nrow(ftse) - 1L)
+
+saveRDS(ftse, file.path(processed_dir, "ftse_processed.rds"))
+kable(rbind(head(ftse, 3), tail(ftse, 3)), row.names = FALSE,
+      digits = c(0, 2, 4, 4),
+      col.names = c("Date", "Close", "Log close", "Log return (%)"))
+```
+
+The **`r format(nrow(ftse), big.mark = ",")` closes** yield **`r format(n, big.mark = ",")` returns**. Notebook 02 reads `data/processed/ftse_processed.rds`, which retains the first price for the stationarity tests.
+
+# Prices and daily movements
+
+```{r}
+#| label: chart-settings
+
+theme_research <- theme_minimal(base_size = 12) +
+  theme(
+    plot.title = element_text(face = "bold", colour = "#16365C"),
+    plot.subtitle = element_text(colour = "grey35"),
+    panel.grid.minor = element_blank(),
+    strip.text = element_text(face = "bold", hjust = 0)
+  )
+
+show_chart <- function(plot, name, height = 5) {
+  plot <- plot + theme_research
+  ggsave(file.path(figures_dir, paste0("01_", name, ".pdf")),
+         plot = plot, width = 10, height = height)
+  print(plot)
+}
+
+year_axis <- scale_x_date(
+  breaks = as.Date(paste0(seq(2006, 2026, 4), "-01-01")),
+  date_labels = "%Y"
+)
+```
+
+```{r}
+#| label: fig-price-series
+#| fig-cap: "FTSE 100 closing levels, January 2006 to October 2026."
+
+p_price <- ggplot(ftse, aes(date, price)) +
+  geom_line(colour = "#16365C", linewidth = 0.5) +
+  year_axis +
+  labs(title = "FTSE 100 price index", x = NULL, y = "Index points")
+show_chart(p_price, "price_series")
+```
+
+The price chart shows the prolonged decline in 2008–09 and the abrupt drop in early 2020. Percentage returns put the daily moves in these episodes on a comparable scale despite different starting index levels.
+
+```{r}
+#| label: fig-return-series
+#| fig-cap: "Daily log returns in percentage units. The horizontal line marks zero."
+
+p_returns <- ggplot(ftse_returns, aes(date, log_return)) +
+  geom_hline(yintercept = 0, colour = "grey60") +
+  geom_line(colour = "#16365C", linewidth = 0.3) +
+  year_axis +
+  labs(title = "FTSE 100 daily returns", x = NULL, y = "Log return (%)")
+show_chart(p_returns, "return_series")
+```
+
+The lowest daily log return was **`r sprintf("%.2f", min(r))`%** on `r format(ftse_returns$date[which.min(r)], "%d %B %Y")`. The highest was **`r sprintf("%.2f", max(r))`%** on `r format(ftse_returns$date[which.max(r)], "%d %B %Y")`. Both dates fall within clusters of large positive and negative returns.
+
+# Return distribution
+
+## Location, dispersion and tail behaviour
+
+The mean, median, standard deviation and extremes are in percentage units. Skewness and excess kurtosis use finite-sample adjustments. Both are zero for a normal population.
+
+```{r}
+#| label: tbl-descriptive-statistics
+#| tbl-cap: "Descriptive statistics of daily FTSE 100 returns"
+
+
+# Empirical central moments
+m2 <- mean((r - mean(r))^2)
+m3 <- mean((r - mean(r))^3)
+m4 <- mean((r - mean(r))^4)
+
+# Bias-adjusted skewness and excess kurtosis
+skewness <- sqrt(n * (n - 1)) / (n - 2) *
+  (m3 / m2^(3/2))
+
+excess_kurtosis <- (n - 1) / ((n - 2) * (n - 3)) *
+  ((n + 1) * (m4 / m2^2 - 3) + 6)
+
+summary_stats <- data.frame(
+  Statistic = c(
+    "Observations",
+    "Mean",
+    "Median",
+    "Standard deviation",
+    "Minimum",
+    "Maximum",
+    "Skewness",
+    "Excess kurtosis"
+  ),
+  Value = c(
+    n,
+    mean(r),
+    median(r),
+    sd(r),
+    min(r),
+    max(r),
+    skewness,
+    excess_kurtosis
+  )
+)
+
+kable(
+  summary_stats,
+  digits = 4,
+  row.names = FALSE
+)
+
+write.csv(
+  summary_stats,
+  file.path(tables_dir, "01_descriptive_statistics.csv"),
+  row.names = FALSE
+)
+```
+
+The daily mean of `r sprintf("%.3f", mean(r))`% is small relative to the standard deviation of `r sprintf("%.3f", sd(r))`%. Negative skewness reflects the influence of large losses. The excess kurtosis of `r sprintf("%.2f", excess_kurtosis)` suggests that a normal model may understate the frequency of extreme moves.
+
+## How often do large moves occur?
+
+```{r}
+#| label: fig-return-distribution
+#| fig-cap: "The red curve is a normal density with the sample mean and standard deviation."
+
+extreme_count <- sum(abs(r - mean(r)) > 3 * sd(r))
+normal_count <- n * 2 * pnorm(-3)
+
+p_distribution <- ggplot(ftse_returns, aes(log_return)) +
+  geom_histogram(aes(y = after_stat(density)), bins = 80,
+                 fill = "#31577D", colour = "white", linewidth = 0.2) +
+  stat_function(fun = dnorm, args = list(mean = mean(r), sd = sd(r)),
+                colour = "#B3424C", linewidth = 1, n = 501) +
+  labs(title = "Daily returns and the fitted normal density",
+       x = "Log return (%)", y = "Density")
+show_chart(p_distribution, "return_distribution")
+```
+
+**`r extreme_count` returns** were more than three sample standard deviations from the mean. A normal distribution with the same mean and standard deviation would predict about **`r round(normal_count)`** such observations over this sample. The comparison describes frequency across the full period, without accounting for changes in volatility.
+
+```{r}
+#| label: fig-qq-plot
+#| fig-cap: "The reference line passes through the first and third quartiles."
+
+p_qq <- ggplot(ftse_returns, aes(sample = log_return)) +
+  stat_qq(colour = "#16365C", alpha = 0.55, size = 1) +
+  stat_qq_line(colour = "#B3424C", linewidth = 0.9) +
+  labs(title = "Normal Q-Q plot of daily returns",
+       x = "Standard normal quantile", y = "Observed log return (%)")
+show_chart(p_qq, "qq_plot")
+```
+
+The lower tail falls below the reference line and the upper tail rises above it. Both large losses and large gains are more extreme than the centre of the distribution would suggest under normality.
+
+## Jarque–Bera diagnostic
+
+The Jarque–Bera statistic compares sample skewness and kurtosis with their normal benchmarks. Its conventional calculation uses unadjusted central moments.
+
+```{r}
+#| label: tbl-jarque-bera
+#| tbl-cap: "Jarque–Bera diagnostic under the conventional independent normal benchmark"
+
+jb <- n / 6 * ((m3 / m2^(3/2))^2 + (m4 / m2^2 - 3)^2 / 4)
+jb_p <- pchisq(jb, df = 2, lower.tail = FALSE)
+kable(data.frame(Statistic = round(jb, 2), df = 2,
+                 p = format.pval(jb_p, eps = 0.001)),
+      col.names = c("Jarque–Bera", "Degrees of freedom", "Nominal p-value"))
+```
+
+The conventional test rejects normality at 5%. Volatility clustering limits the reliability of the nominal p-value. Even conditionally Gaussian returns can have heavy unconditional tails when volatility changes over time. We therefore assess the innovation distribution again after modelling conditional variance.
+
+# Volatility clustering
+
+## When do large moves occur?
+
+Squaring removes the sign of each return. The resulting series provides a noisy proxy for conditional variance when the conditional mean is close to zero.
+
+```{r}
+#| label: fig-squared-returns
+#| fig-cap: "Squared daily log returns reveal clusters of large moves in 2008–09 and 2020."
+
+p_squared <- ggplot(ftse_returns, aes(date, log_return^2)) +
+  geom_line(colour = "#16365C", linewidth = 0.35) +
+  year_axis +
+  labs(title = "Magnitude of daily FTSE 100 moves", x = NULL,
+       y = expression("Squared log return (" * plain("%")^2 * ")"))
+show_chart(p_squared, "squared_returns")
+```
+
+## Dependence across trading days
+
+We compare autocorrelations at lags 1 to 30 on a common scale. Each lag counts successive observed returns.
+
+```{r}
+#| label: fig-acf-comparison
+#| fig-height: 6
+#| fig-cap: "Dashed lines mark approximate pointwise 95% reference bounds under independent white noise."
+
+acf_values <- function(x) {
+  as.numeric(acf(x, lag.max = 30, plot = FALSE)$acf)[-1]
+}
+raw_acf <- acf_values(r)
+sq_acf <- acf_values(r^2)
+acf_comparison <- data.frame(
+  lag = rep(1:30, 2),
+  correlation = c(raw_acf, sq_acf),
+  series = rep(c("Daily returns", "Squared returns"), each = 30)
+)
+bound <- 1.96 / sqrt(n)
+
+p_acf <- ggplot(acf_comparison, aes(lag, correlation)) +
+  geom_hline(yintercept = 0, colour = "grey50") +
+  geom_hline(yintercept = c(-bound, bound), colour = "#B3424C",
+             linetype = "dashed") +
+  geom_segment(aes(xend = lag, yend = 0), colour = "#16365C",
+               linewidth = 0.85) +
+  facet_wrap(~ series, ncol = 1) +
+  scale_x_continuous(breaks = c(1, seq(5, 30, 5))) +
+  labs(title = "Serial dependence in returns and squared returns",
+       x = "Lag (observations)", y = "Autocorrelation")
+show_chart(p_acf, "acf_comparison", height = 6)
+```
+
+At lag one, the autocorrelation is **`r sprintf("%.3f", raw_acf[1])`** for returns and **`r sprintf("%.3f", sq_acf[1])`** for squared returns. The largest absolute return autocorrelation is only `r sprintf("%.3f", max(abs(raw_acf)))`, although `r sum(abs(raw_acf) > bound)` of the 30 lags cross the reference bounds. These bounds are a visual guide because volatility varies and we inspect multiple lags.
+
+Squared-return autocorrelations are positive at all 30 lags. They peak at `r sprintf("%.3f", max(sq_acf))` at lag `r which.max(sq_acf)` and remain at `r sprintf("%.3f", sq_acf[30])` at lag 30. Large moves tend to occur close together even when their signs differ.
+
+# Implications for modelling
+
+The clearest pattern is persistence in the size of returns. The weaker correlations in returns themselves leave an open question about whether a dynamic mean improves forecasts.
+
+Notebook 02 checks stationarity before Notebook 03 compares ARMA mean equations and tests their residuals for ARCH effects. Notebook 04 then models conditional variance. Notebook 05 evaluates whether these patterns improve one-step forecasts of returns and variance.
