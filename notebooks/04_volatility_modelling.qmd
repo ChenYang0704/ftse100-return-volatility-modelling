@@ -461,7 +461,7 @@ The Jarque–Bera test rejects normality for **`r sum(gaussian_jb$P_Value < 0.05
 
 ## Does the extra distribution parameter help?
 
-The AIC, SBIC and HQIC values below are **per observation**. Lower is better. Notebook 03 used totals, so its printed criteria are on a different scale.
+As in Notebook 03 and the report, the tables show AIC, SBIC and HQIC **per observation**. Lower values are preferred. We compare the Gaussian and Student-t fits within each variance family.
 
 ```{r}
 #| label: tbl-innovation-distribution-comparison
@@ -703,7 +703,9 @@ kable(root_summary, digits = 7, row.names = FALSE,
       col.names = c("Polynomial", "Minimum root modulus", "Roots on or inside unit circle"))
 ```
 
-The numerical check is separate. We require a finite value of the Hessian conditioning indicator `condH` in `rugarch`. A non-finite value casts doubt on parameter inference. A finite value meets this screening rule but cannot guarantee a reliable optimum.
+We check numerical reliability separately from residual behaviour. The Hessian describes the curvature of the log likelihood near the fitted coefficients. When this matrix is poorly conditioned, small numerical errors can materially affect the estimated standard errors.
+
+The `rugarch` indicator `condH` estimates how many decimal places may have been lost to numerical error. We exclude fits with non-finite values. A finite value passes this screen without guaranteeing reliable standard errors or a global optimum.
 
 ## Is a constant mean worth estimating?
 
@@ -1440,7 +1442,9 @@ ggsave(file.path(figures_dir, "04_egarch21_shock_response.pdf"),
 impact
 ```
 
-The negative shock gives **`r round(100 * (ratio - 1), 2)`% higher next-day volatility** than the positive shock. The positive second-lag sign coefficient partly offsets this difference on the following day. With subsequent standardised shocks held equal, the two-day volatility ratio is $\exp[-(\beta_1\alpha_1+\alpha_2)]$, or **`r round(exp(-(b["beta1"] * b["alpha1"] + b["alpha2"])), 3)`**.
+A negative one-standard-deviation shock leads to a **`r round(100 * (ratio - 1), 2)`% higher next-day volatility forecast** than a positive shock of the same size. This asymmetry ($\alpha_1<0$) is consistent with a leverage effect, although the model cannot establish its cause.
+
+On the second day, the positive sign coefficient $\alpha_2$ partly offsets the difference carried forward through $\beta_1$. Holding the next standardised shock equal in both cases, the ratio of the two volatility forecasts falls to $\exp[-(\beta_1\alpha_1+\alpha_2)]$, or **`r round(exp(-(b["beta1"] * b["alpha1"] + b["alpha2"])), 3)`**.
 
 ## Persistence and long-run risk
 

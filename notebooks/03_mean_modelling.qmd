@@ -287,9 +287,11 @@ The check flags **`r nrow(nested_check)` fits**. Convergence and usable standard
 
 For log likelihood $\ell$ and $T$ observations, each criterion takes the form $-2\ell + ck$. The penalty $c$ is $2$ for AIC, $\ln T$ for SBIC and $2\ln\ln T$ for HQIC. Smaller values are preferred. The count $k=p+q+2$ includes the mean and innovation variance alongside the $p+q$ lag coefficients.
 
+For consistency with Notebook 04 and the report, the tables display $(-2\ell+ck)/T$ to six decimal places. All candidates use the same sample, so dividing by $T$ preserves the rankings. Model selection and CSV exports use the unrounded totals.
+
 ```{r}
 #| label: tbl-preferred-arma-models
-#| tbl-cap: "Preferred ARMA specifications by information criteria"
+#| tbl-cap: "Preferred ARMA specifications by information criteria per observation"
 
 # Retain successfully estimated models
 valid_models <- arma_results %>%
@@ -313,9 +315,15 @@ best_models <- bind_rows(
 ) %>%
   select(Criterion, Model, AIC, SBIC, HQIC)
 
+# Rescale only the displayed columns.
+display_criteria <- function(results) {
+  results %>%
+    mutate(across(c(AIC, SBIC, HQIC), ~sprintf("%.6f", .x / n_train)))
+}
+
 kable(
-  best_models,
-  digits = 2,
+  display_criteria(best_models),
+  align = "llrrr",
   row.names = FALSE
 )
 ```
@@ -587,7 +595,7 @@ The roots of $1-\sum_i \phi_i z^i$ and $1+\sum_j \theta_j z^j$ must lie outside 
 #| tbl-cap: "Stationarity and invertibility verification of competing ARMA models"
 
 # Calculate characteristic roots
-check_roots <- function(fit, model_name) {
+characteristic_roots <- function(fit) {
 
   estimates <- coef(fit)
 
@@ -613,7 +621,15 @@ check_roots <- function(fit, model_name) {
   } else {
     complex(0)
   }
+  list(ar = ar_roots, ma = ma_roots)
+}
 
+check_roots <- function(fit, model_name) {
+  roots <- characteristic_roots(fit)
+  ar_roots <- roots$ar
+  ma_roots <- roots$ma
+
+  # Minimum root moduli
   # Minimum root moduli
   min_ar <- if (length(ar_roots) > 0) {
     min(Mod(ar_roots))
@@ -652,6 +668,14 @@ root_results <- bind_rows(
   })
 )
 
+# Compare the conjugate pairs nearest the unit circle.
+roots54 <- characteristic_roots(arma_fits[["ARMA(5,4)"]])
+nearest_pair <- function(z) {
+  root <- z[which.min(abs(Mod(z) - 1))]
+  stopifnot(abs(Im(root)) > 0, any(Mod(z - Conj(root)) < 1e-7))
+  sprintf("%.4f ± %.4fi", Re(root), abs(Im(root)))
+}
+
 kable(
   root_results,
   digits = 4,
@@ -666,7 +690,9 @@ kable(
 )
 ```
 
-The smallest AR and MA root moduli for ARMA(5,4) are `r round(root_results$Min_AR_Root[5], 4)` and `r round(root_results$Min_MA_Root[5], 4)`. Both lie close to one. Small numerical changes can affect coefficient inference, so we give little weight to individual significance counts in this fit.
+The smallest AR and MA root moduli for ARMA(5,4) are `r round(root_results$Min_AR_Root[5], 4)` and `r round(root_results$Min_MA_Root[5], 4)`. Both pairs lie just outside the unit circle.
+
+The AR roots (**`r nearest_pair(roots54$ar)`**) nearly coincide with the MA roots (**`r nearest_pair(roots54$ma)`**) in both their real and imaginary parts. The corresponding factors in the numerator and denominator of the ARMA model may therefore largely cancel. This could make the return dynamics simpler than the nine lag coefficients suggest and individual estimates sensitive to small changes in the data.
 
 ## Residual distribution
 
@@ -988,7 +1014,7 @@ Even the largest p-value for each test is below 0.0001. All five mean equations 
 
 ```{r}
 #| label: tbl-mean-comparison
-#| tbl-cap: "Lag significance at 5% and residual test results for the six detailed comparisons"
+#| tbl-cap: "Information criteria per observation, significant lags and residual checks"
 
 selection_models <- coefficient_models
 model_comparison <- diagnostic_results %>%
@@ -1016,15 +1042,16 @@ model_comparison <- diagnostic_results %>%
 # Verify comparison completeness
 stopifnot(nrow(model_comparison) == length(selection_models))
 
-kable(select(model_comparison, Model, AIC, SBIC, HQIC, Significant, Non_Rejected),
-      digits = 2, col.names = c("Model", "AIC", "SBIC", "HQIC",
+kable(display_criteria(select(model_comparison, Model, AIC, SBIC, HQIC,
+                              Significant, Non_Rejected)),
+      align = "lrrrrr", col.names = c("Model", "AIC", "SBIC", "HQIC",
                                 "Significant lags", "LB passes (of 20)"))
 ```
 
 The information criteria suggest different starting points for joint estimation.
 
 - **ARMA(0,0)** is the SBIC choice. We compare its estimated mean with a separate zero-mean specification.
-- **ARMA(2,3)** minimises HQIC. **ARMA(3,2)** has the same parameter count and an HQIC only `r round(model_comparison$HQIC[4] - model_comparison$HQIC[3], 2)` higher. Both pass `r model_comparison$Non_Rejected[3]` of 20 residual checks.
+- **ARMA(2,3)** minimises HQIC. **ARMA(3,2)** has the same parameter count and an HQIC only `r sprintf("%.6f", (model_comparison$HQIC[4] - model_comparison$HQIC[3]) / n_train)` higher per observation. Both pass `r model_comparison$Non_Rejected[3]` of 20 residual checks.
 - **ARMA(5,4)** minimises AIC but passes only `r model_comparison$Non_Rejected[5]` of 20 residual checks. We retain it to see whether its apparent fit advantage survives joint estimation.
 
 **ARMA(5,5)** has the most residual non-rejections but still fails the full screen. Its ten lag coefficients, sensitivity to starting values and lack of a criterion win make it useful as a diagnostic comparison only.
